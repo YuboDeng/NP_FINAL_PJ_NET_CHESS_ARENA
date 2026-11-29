@@ -1,0 +1,7 @@
+server
+*.exe
+*.o
+*.out
+.vscode/
+build/
+.env
