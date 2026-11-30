@@ -13,16 +13,17 @@
 using SA = sockaddr;
 
 tcp_serv::tcp_serv(std::uint16_t port) {
-
     if ((listenfd = socket(AF_INET, SOCK_STREAM, 0)) == -1)
         throw std::system_error(
             errno, std::generic_category(), "socket"
         );
 
     int opt = 1;
+
     if (setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
         int err = errno;
         close(listenfd);
+
         throw std::system_error(
             err, std::generic_category(), "setsockopt"
         );
@@ -37,6 +38,7 @@ tcp_serv::tcp_serv(std::uint16_t port) {
     if (bind(listenfd, (SA *) &servaddr, sizeof(servaddr)) == -1) {
         int err = errno;
         close(listenfd);
+
         throw std::system_error(
             err, std::generic_category(), "bind"
         );
@@ -45,22 +47,27 @@ tcp_serv::tcp_serv(std::uint16_t port) {
     if (listen(listenfd, SOMAXCONN) == -1) {
         int err = errno;
         close(listenfd);
+
         throw std::system_error(
             err, std::generic_category(), "listen"
         );
     }
 
     int flags;
+
     if ((flags = fcntl(listenfd, F_GETFL, 0)) == -1) {
         int err = errno;
         close(listenfd);
+
         throw std::system_error(
             err, std::generic_category(), "fcntl F_GETFL"
         );
     }
+
     if (fcntl(listenfd, F_SETFL, flags | O_NONBLOCK) == -1) {
         int err = errno;
         close(listenfd);
+
         throw std::system_error(
             err, std::generic_category(), "fcntl F_SETFL"
         );
@@ -69,6 +76,7 @@ tcp_serv::tcp_serv(std::uint16_t port) {
 
 tcp_serv::~tcp_serv() {
     for (auto &[id, conn] : connections) close(conn.connfd);
+
     close(listenfd);
 }
 
@@ -81,14 +89,17 @@ void tcp_serv::run() {
 
         FD_SET(listenfd, &rset);
 
-        int n, maxfdp1 = listenfd+1;
+        int n, maxfdp1 = listenfd + 1;
+
         for (auto &[id, conn] : connections) {
             FD_SET(conn.connfd, &rset);
-            if (!conn.tx_buffer.empty())FD_SET(conn.connfd, &wset);
-            if (conn.connfd >= maxfdp1) maxfdp1 = conn.connfd+1;
+
+            if (!conn.tx_buffer.empty()) FD_SET(conn.connfd, &wset);
+            if (conn.connfd >= maxfdp1) maxfdp1 = conn.connfd + 1;
         }
 
         timeval timeout{1, 0};
+
         if ((n = select(maxfdp1, &rset, &wset, nullptr, &timeout)) < 0) {
             if (errno == EINTR) continue;
 
@@ -105,22 +116,31 @@ void tcp_serv::run() {
 
         for (auto it = connections.begin(); it != connections.end();) {
             auto &[id, conn] = *it;
+
             if (FD_ISSET(conn.connfd, &rset)) {
                 if (!handle_readable(conn)) {
+                    connid disconnected_id = conn.id;
+
                     close(conn.connfd);
                     it = connections.erase(it);
+                    handle_disconnect(disconnected_id);
+
                     continue;
                 }
             }
 
             if (FD_ISSET(conn.connfd, &wset)) {
                 if (!handle_writable(conn)) {
+                    connid disconnected_id = conn.id;
+
                     close(conn.connfd);
                     it = connections.erase(it);
+                    handle_disconnect(disconnected_id);
+
                     continue;
                 }
             }
-        
+
             it++;
         }
     }
@@ -131,32 +151,39 @@ void tcp_serv::accept_connections() {
     socklen_t clilen = sizeof(cliaddr);
 
     int connfd;
+
     if ((connfd = accept(listenfd, (SA *) &cliaddr, &clilen)) < 0) {
         if (errno == EINTR) return;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
         if (errno == ECONNABORTED) return;
+
         throw std::system_error(
             errno, std::generic_category(), "accept"
         );
     }
 
     int flags;
+
     if ((flags = fcntl(connfd, F_GETFL, 0)) == -1) {
         int err = errno;
         close(connfd);
+
         throw std::system_error(
             err, std::generic_category(), "fcntl F_GETFL"
         );
     }
+
     if (fcntl(connfd, F_SETFL, flags | O_NONBLOCK) == -1) {
         int err = errno;
         close(connfd);
+
         throw std::system_error(
             err, std::generic_category(), "fcntl F_SETFL"
         );
     }
 
-    connid id = curr_id++; 
+    connid id = curr_id++;
+
     connections.emplace(id, connection{id, connfd, "", ""});
 }
 
@@ -164,24 +191,29 @@ bool tcp_serv::handle_readable(connection &conn) {
     char buf[4096];
 
     int n = read(conn.connfd, buf, sizeof(buf));
+
     if (n > 0) {
         conn.rx_buffer.append(buf, n);
         process_buf(conn);
+
         return true;
     }
     else if (n == 0) return false;
     else {
         if (errno == EINTR) return true;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+
         return false;
     }
 }
 
 void tcp_serv::process_buf(connection &conn) {
-    int pos;
+    std::size_t pos;
+
     while ((pos = conn.rx_buffer.find('\n')) != std::string::npos) {
-        std::string msg = conn.rx_buffer.substr(0, pos+1);
-        conn.rx_buffer.erase(0, pos+1);
+        std::string msg = conn.rx_buffer.substr(0, pos + 1);
+        conn.rx_buffer.erase(0, pos + 1);
+
         handle_msg(conn.id, msg);
     }
 }
@@ -189,15 +221,23 @@ void tcp_serv::process_buf(connection &conn) {
 bool tcp_serv::handle_writable(connection &conn) {
     if (conn.tx_buffer.empty()) return true;
 
-    int n = send(conn.connfd, conn.tx_buffer.data(), conn.tx_buffer.size(), MSG_NOSIGNAL);
+    int n = send(
+        conn.connfd,
+        conn.tx_buffer.data(),
+        conn.tx_buffer.size(),
+        MSG_NOSIGNAL
+    );
+
     if (n > 0) {
         conn.tx_buffer.erase(0, n);
+
         return true;
     }
     else if (n == 0) return false;
     else {
         if (errno == EINTR) return true;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+
         return false;
     }
 }
