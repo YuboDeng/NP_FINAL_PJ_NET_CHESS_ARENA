@@ -88,12 +88,18 @@ void tcp_serv::run() {
             if (conn.connfd >= maxfdp1) maxfdp1 = conn.connfd+1;
         }
 
-        if ((n = select(maxfdp1, &rset, &wset, nullptr, nullptr)) < 0) {
+        timeval timeout{1, 0};
+        if ((n = select(maxfdp1, &rset, &wset, nullptr, &timeout)) < 0) {
             if (errno == EINTR) continue;
+
             throw std::system_error(
                 errno, std::generic_category(), "select"
             );
         }
+
+        handle_tick();
+
+        if (n == 0) continue;
 
         if (FD_ISSET(listenfd, &rset)) accept_connections();
 

@@ -1,10 +1,10 @@
-#include "tcp_serv.hpp"
+#include "application.hpp"
 #include <iostream>
 #include <exception>
 
 int main() {
     try {
-        tcp_serv server(8080);
+        application server(8080);
 
         std::cout << "Server initialized successfully\n";
 

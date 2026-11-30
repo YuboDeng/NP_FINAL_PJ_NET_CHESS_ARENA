@@ -28,6 +28,8 @@ class tcp_serv{
 protected:
     bool prepare_msg(connid id, const std::string &msg); // true if succes else connid DNE 
     virtual void handle_msg(connid id, const std::string &msg) = 0;
+    virtual void handle_disconnect(connid id) = 0;
+    virtual void handle_tick() = 0;
 public:
     tcp_serv(std::uint16_t port);
     ~tcp_serv();

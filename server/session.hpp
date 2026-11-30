@@ -6,9 +6,12 @@
 #include <unordered_map>
 #include <string>
 #include <cstdint>
+#include <vector>
+
 
 using userid = uint64_t;
 using playerid = uint64_t;
+using timestamp = std::chrono::steady_clock::time_point;
 
 // every player has a pid, but only registered one has uid stored id db 
 struct session {
@@ -16,6 +19,7 @@ struct session {
     std::optional<userid> uid;
     std::optional<connid> cid;
     std::string username;
+    std::optional<timestamp> disconnected_at = std::nullopt;
 };
 
 struct login_result {
@@ -27,7 +31,12 @@ class session_manager {
     playerid curr_pid = 0;
     std::unordered_map<playerid, session> sessions;
     session *find_player_by_uid(userid uid);
+    session *find_player_by_cid(connid cid);
 public:
     std::optional<login_result> login(connid cid, userid uid, const std::string &username);
+    std::optional<playerid> guest_login(connid cid, const std::string &username);
+    std::optional<playerid> logout(connid cid);
+    std::optional<playerid> disconnect(connid cid);
+    std::vector<playerid> expire_sessions();
 
 };
