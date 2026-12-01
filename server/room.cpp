@@ -23,6 +23,8 @@ std::optional<roomid> room_manager::create_room(
         }
     );
 
+    clear_join_requests(pid);
+
     return rid;
 }
 
@@ -51,6 +53,8 @@ bool room_manager::join_room(playerid pid, roomid rid) {
 
     r->members.insert(pid);
 
+    clear_join_requests(pid);
+
     return true;
 }
 
@@ -65,14 +69,13 @@ std::optional<roomid> room_manager::leave_room(playerid pid) {
     roomid rid = r->rid;
 
     leave_queue(pid);
-
     r->members.erase(pid);
     r->players.erase(pid);
 
+    reset_champion(*r, pid);
+
     if (r->members.empty()) rooms.erase(rid);
     else if (r->owner == pid) r->owner = *r->members.begin();
-
-    reset_champion(*r, pid);
 
     return rid;
 }
@@ -131,13 +134,16 @@ bool room_manager::is_owner(playerid pid, roomid rid) const {
     return it->second.owner == pid;
 }
 
-bool room_manager::assign_players(playerid p1, playerid p2) {
-    room *r = find_room_by_pid(p1);
+// owner can only set players in his room
+bool room_manager::assign_players(roomid rid, playerid p1, playerid p2) {
+    room *r = find_room_by_rid(rid);
 
     if (r == nullptr) return false;
     if (r->current_game.has_value()) return false;
     if (r->mode != room_mode::MANUAL) return false;
     if (p1 == p2) return false;
+
+    if (!r->members.count(p1)) return false;
     if (!r->members.count(p2)) return false;
 
     r->players = {
@@ -308,10 +314,7 @@ bool room_manager::finish_game(
     return true;
 }
 
-bool room_manager::change_game_settings(
-    roomid rid,
-    const game_settings &settings
-) {
+bool room_manager::change_game_settings(roomid rid, const game_settings &settings) {
     room *r = find_room_by_rid(rid);
 
     if (r == nullptr) return false;
@@ -332,9 +335,7 @@ bool room_manager::change_game_settings(
     return true;
 }
 
-void room_manager::update_arena_stats(
-    room &r, playerid winner
-) {
+void room_manager::update_arena_stats(room &r, playerid winner) {
     arena_stats &s = r.arena;
 
     if (s.champion == winner) {
@@ -359,9 +360,7 @@ void room_manager::update_arena_stats(
     }
 }
 
-void room_manager::reset_champion(
-    room &r, playerid pid
-) {
+void room_manager::reset_champion(room &r, playerid pid) {
     if (r.mode != room_mode::ARENA) return;
 
     arena_stats &s = r.arena;
@@ -408,4 +407,85 @@ std::optional<arena_stats> room_manager::get_arena_stats(roomid rid) const {
     if (r.mode != room_mode::ARENA) return std::nullopt;
 
     return r.arena;
+}
+
+bool room_manager::request_join_room(playerid pid, roomid rid) {
+    room *r = find_room_by_rid(rid);
+
+    if (r == nullptr) return false;
+    if (!r->is_private) return false;
+    if (find_room_by_pid(pid) != nullptr) return false;
+
+    return r->pending_requests.insert(pid).second;
+}
+
+bool room_manager::approve_join_request(roomid rid, playerid pid) {
+    room *r = find_room_by_rid(rid);
+
+    if (r == nullptr) return false;
+    if (!r->is_private) return false;
+    if (!r->pending_requests.count(pid)) return false;
+    if (find_room_by_pid(pid) != nullptr) return false;
+
+    r->members.insert(pid);
+
+    // only one of rooms can be joined
+    clear_join_requests(pid);
+    
+    return true;
+}
+
+bool room_manager::remove_join_request(roomid rid, playerid pid) {
+    room *r = find_room_by_rid(rid);
+
+    if (r == nullptr) return false;
+    if (!r->is_private) return false;
+
+    return r->pending_requests.erase(pid) != 0;
+}
+
+void room_manager::clear_join_requests(playerid pid) {
+    for (auto &[rid, r] : rooms) r.pending_requests.erase(pid);
+}
+
+std::optional<std::vector<playerid>> room_manager::get_pending_requests(roomid rid) const {
+    auto it = rooms.find(rid);
+
+    if (it == rooms.end()) return std::nullopt;
+
+    const room &r = it->second;
+
+    if (!r.is_private) return std::nullopt;
+
+    return std::vector<playerid>(
+        r.pending_requests.begin(),
+        r.pending_requests.end()
+    );
+}
+
+std::optional<room_stats>
+room_manager::get_room_stats(roomid rid) const {
+    auto it = rooms.find(rid);
+
+    if (it == rooms.end()) return std::nullopt;
+
+    const room &r = it->second;
+
+    return room_stats{
+        room_info{
+            r.rid,
+            r.owner,
+            r.name,
+            r.is_private,
+            r.mode,
+            r.members.size(),
+            r.players.size()
+        },
+        r.settings,
+        r.current_game,
+        std::vector<playerid>(r.members.begin(), r.members.end()),
+        r.players,
+        std::vector<playerid>(r.waiting_queue.begin(), r.waiting_queue.end()),
+        get_arena_stats(rid)
+    };
 }

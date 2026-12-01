@@ -40,6 +40,11 @@ struct arena_stats {
     unsigned int total_defenses = 0;
 };
 
+struct game_settings {
+    int minutes = 10;
+    bool rated = false;
+};
+
 struct room {
     roomid rid;
     playerid owner;
@@ -56,6 +61,8 @@ struct room {
     std::optional<gameid> current_game = std::nullopt;
     game_settings settings{};
     arena_stats arena{};
+
+    std::unordered_set<playerid> pending_requests{};
 };
 
 struct room_info {
@@ -71,15 +78,22 @@ struct room_info {
     
 };
 
-struct game_settings {
-    int minutes = 10;
-    bool rated = false;
-};
-
 struct room_start_info {
     playerid p1;
     playerid p2;
     game_settings settings;
+};
+
+struct room_stats {
+    room_info info;
+    game_settings settings;
+    std::optional<gameid> current_game;
+
+    std::vector<playerid> members;
+    std::unordered_map<playerid, bool> players;
+    std::vector<playerid> waiting_queue;
+
+    std::optional<arena_stats> arena; 
 };
 
 class room_manager {
@@ -87,7 +101,6 @@ class room_manager {
     std::unordered_map<roomid, room> rooms;
 
     room *find_room_by_rid(roomid rid);
-    room *find_room_by_pid(playerid pid);
 
     void update_arena_stats(room &r, playerid winner);
     void reset_champion(room &r, playerid pid);
@@ -110,17 +123,22 @@ public:
         roomid rid,
         const game_settings &settings
     );
+    bool request_join_room(playerid pid, roomid rid);
+    bool approve_join_request(roomid rid, playerid pid);
+    bool remove_join_request(roomid rid, playerid pid);
+    void clear_join_requests(playerid pid);
+    std::optional<std::vector<playerid>> get_pending_requests(roomid rid) const;
 
     // common player functions (seating and readiness)
     bool set_ready(playerid pid, bool ready);
     bool leave_seat(playerid pid);
-    bool take_seat(playerid pid);                             // casual mode
-    bool assign_players(playerid p1, playerid p2);            // manual mode
-    void fill_seats(roomid rid);                              // arena mode and rotation mode only
+    bool take_seat(playerid pid);                               // casual mode
+    bool assign_players(roomid rid, playerid p1, playerid p2);  // manual mode
+    void fill_seats(roomid rid);                                // arena mode and rotation mode only
 
     // queues management
-    bool join_queue(playerid pid);                            // arena mode and rotation mode only
-    bool leave_queue(playerid pid);                           // arena mode and rotation mode only
+    bool join_queue(playerid pid);             // arena mode and rotation mode only
+    bool leave_queue(playerid pid);            // arena mode and rotation mode only
 
     // stats settlement
     std::vector<daily_arena_result> daily_arena_settlement(); // arena mode 
@@ -135,5 +153,6 @@ public:
         bool aborted = false
     );
     std::optional<arena_stats> get_arena_stats(roomid rid) const;
-
+    std::optional<room_stats> get_room_stats(roomid rid) const;
+    room *find_room_by_pid(playerid pid);
 };
