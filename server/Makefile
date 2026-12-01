@@ -1,13 +1,15 @@
 CXX := g++
 CXXFLAGS := -std=c++17 -Wall -Wextra -g
+CPPFLAGS := -Iinclude -Ithird_party/chess
 
 TARGET := server
 
-SRCS := main.cpp application.cpp tcp_serv.cpp \
-        session.cpp protocol.cpp room.cpp
+SRC_DIR := src
+INC_DIR := include
 
-HEADERS := application.hpp tcp_serv.hpp \
-           session.hpp protocol.hpp room.hpp
+SRCS := $(wildcard $(SRC_DIR)/*.cpp)
+HEADERS := $(wildcard $(INC_DIR)/*.hpp) \
+           third_party/chess/chess.hpp
 
 .PHONY: all build clean
 
@@ -18,7 +20,7 @@ build: $(TARGET)
 
 $(TARGET): $(SRCS) $(HEADERS)
 	$(RM) $(TARGET) $(TARGET).exe
-	$(CXX) $(CXXFLAGS) $(SRCS) -o $(TARGET)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SRCS) -o $(TARGET)
 
 clean:
 	$(RM) $(TARGET) $(TARGET).exe
