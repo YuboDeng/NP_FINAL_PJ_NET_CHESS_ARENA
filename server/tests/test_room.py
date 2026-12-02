@@ -23,8 +23,8 @@ using mode = room_mode;
 roomid create(room_manager &m, playerid owner, mode type, bool priv = false) {
     return m.create_room(owner, "Test room", priv, type).value();
 }
-room_stats state(room_manager &m, roomid rid) {
-    return m.get_room_stats(rid).value();
+room_snapshot state(room_manager &m, roomid rid) {
+    return m.get_room_snapshot(rid).value();
 }
 void start(room_manager &m, roomid rid, playerid a, playerid b, gameid gid) {
     CHECK(m.set_ready(a, true));
@@ -35,10 +35,10 @@ void start(room_manager &m, roomid rid, playerid a, playerid b, gameid gid) {
     CHECK((info.p2 == a || info.p2 == b));
     CHECK(m.bind_game(rid, gid));
 }
-void all_unready(const room_stats &s) {
+void all_unready(const room_snapshot &s) {
     for (const auto &p : s.players) CHECK(!p.second);
 }
-std::set<playerid> members(const room_stats &s) {
+std::set<playerid> members(const room_snapshot &s) {
     return {s.members.begin(), s.members.end()};
 }
 
@@ -72,7 +72,7 @@ void lifecycle() {
     CHECK(m.leave_room(1) == r);
     CHECK(m.is_owner(3, r));
     CHECK(m.leave_room(3) == r);
-    CHECK(!m.get_room_stats(r));
+    CHECK(!m.get_room_snapshot(r));
     CHECK(!m.leave_room(3));
     CHECK(m.list_rooms().size() == 1);
     CHECK(create(m, 3, mode::CASUAL) != r);
@@ -364,7 +364,7 @@ void snapshots() {
     CHECK(m.set_ready(1, true));
     CHECK(!s.players.at(1)); // snapshot is a copy
     CHECK(state(m, r).players.at(1));
-    CHECK(!m.get_room_stats(99999));
+    CHECK(!m.get_room_snapshot(99999));
 }
 
 int main(int argc, char **argv) {

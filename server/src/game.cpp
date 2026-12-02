@@ -1,11 +1,8 @@
 #include "game.hpp"
 #include <utility>
-#include <vector>
-#include <cstdint>
-#include <string>
 
 std::optional<gameid> game_manager::create_game(
-    roomid rid,
+    std::optional<roomid> rid,
     playerid p1,
     playerid p2,
     const game_settings &settings
@@ -17,7 +14,7 @@ std::optional<gameid> game_manager::create_game(
     if (m != 1 && m != 3 && m != 5 && m != 10) return std::nullopt;
 
     for (const auto &[gid, g] : games) {
-        if (g.rid == rid) return std::nullopt;
+        if (rid.has_value() && g.rid == rid) return std::nullopt;
 
         if (g.white == p1 || g.black == p1 || 
             g.white == p2 || g.black == p2) return std::nullopt;
@@ -130,24 +127,9 @@ move_result game_manager::make_move(
 
     if ((is_white ? g->white : g->black) != pid) return move_result::NOT_YOUR_TURN;
 
-    auto &remaining = is_white ? g->white_time : g->black_time;
-
     timestamp now = std::chrono::steady_clock::now();
 
-    auto elapsed = now - g->curr_turn_started_at;
-
-    if (g->settings.minutes != 0 && elapsed >= remaining) {
-        remaining = std::chrono::milliseconds(0);
-    
-        g->result = game_result{
-            is_white
-                ? game_outcome::BLACK_WIN
-                : game_outcome::WHITE_WIN,
-            game_end_reason::TIMEOUT
-        };
-    
-        return move_result::TIMEOUT;
-    }
+    if (settle_timeout(*g, now)) return move_result::TIMEOUT;
 
     // generate all moves to check if a move is legal
     // not trusting client
@@ -158,14 +140,10 @@ move_result game_manager::make_move(
         if (chess::uci::moveToUci(move) != uci) continue;
 
         // update the move and clock
+        update_clock(*g, now);
+
         g->board.makeMove<true>(move);
 
-        if (g->settings.minutes != 0) {
-            // for precision
-            remaining -= std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
-        }
-
-        g->curr_turn_started_at = now;
 
         g->history.push_back({
             move,
@@ -178,6 +156,8 @@ move_result game_manager::make_move(
         g->revision++;
 
         check_board_result(*g);
+
+        if (g->result.has_value()) g->draw_offer.reset();
 
         return move_result::SUCCESS;
     }
@@ -245,27 +225,7 @@ std::vector<gameid> game_manager::check_timeout() {
     timestamp now = std::chrono::steady_clock::now();
 
     for (auto &[gid, g] : games) {
-        if (g.result.has_value()) continue;
-        if (g.settings.minutes == 0) continue;
-
-        bool is_white = g.board.sideToMove() == chess::Color::WHITE;
-
-        auto &remaining = is_white ? g.white_time : g.black_time;
-
-        auto elapsed = now - g.curr_turn_started_at;
-
-        if (elapsed < remaining) continue;
-
-        remaining = std::chrono::milliseconds(0);
-
-        g.result = game_result{
-            is_white
-                ? game_outcome::BLACK_WIN
-                : game_outcome::WHITE_WIN,
-            game_end_reason::TIMEOUT
-        };
-
-        expired.emplace_back(gid);
+        if (settle_timeout(g, now)) expired.emplace_back(gid);
     }
 
     return expired;
@@ -282,30 +242,13 @@ bool game_manager::resign(gameid gid, playerid pid) {
 
     bool white_resigns = g->white == pid;
 
-    bool white_turn = g->board.sideToMove() == chess::Color::WHITE;
-
-    auto &remaining = white_turn ? g->white_time : g->black_time;
-
     timestamp now = std::chrono::steady_clock::now();
 
-    auto elapsed = now - g->curr_turn_started_at;
+    if (settle_timeout(*g, now)) return true;
 
-    if (g->settings.minutes != 0) {
-        if (elapsed >= remaining) {
-            remaining = std::chrono::milliseconds(0);
+    update_clock(*g, now);
 
-            g->result = game_result{
-                white_turn
-                    ? game_outcome::BLACK_WIN
-                    : game_outcome::WHITE_WIN,
-                game_end_reason::TIMEOUT
-            };
-
-            return true;
-        }
-
-        remaining -= std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
-    }
+    g->draw_offer.reset();
 
     g->result = game_result{
         white_resigns
@@ -352,30 +295,11 @@ bool game_manager::respond_draw(gameid gid, playerid pid, bool accept) {
 
     if (!accept) return true;
 
-    bool white_turn = g->board.sideToMove() == chess::Color::WHITE;
-
-    auto &remaining = white_turn ? g->white_time : g->black_time;
-
     timestamp now = std::chrono::steady_clock::now();
 
-    auto elapsed = now - g->curr_turn_started_at;
+    if (settle_timeout(*g, now)) return true;
 
-    if (g->settings.minutes != 0) {
-        if (elapsed >= remaining) {
-            remaining = std::chrono::milliseconds(0);
-
-            g->result = game_result{
-                white_turn
-                    ? game_outcome::BLACK_WIN
-                    : game_outcome::WHITE_WIN,
-                game_end_reason::TIMEOUT
-            };
-
-            return true;
-        }
-
-        remaining -= std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
-    }
+    update_clock(*g, now);
 
     g->result = game_result{
         game_outcome::DRAW,
@@ -404,24 +328,9 @@ bool game_manager::claim_draw(
 
     if ((is_white ? g->white : g->black) != pid) return false;
 
-    auto &remaining = is_white ? g->white_time : g->black_time;
-
     timestamp now = std::chrono::steady_clock::now();
 
-    auto elapsed = now - g->curr_turn_started_at;
-
-    if (g->settings.minutes != 0 && elapsed >= remaining) {
-        remaining = std::chrono::milliseconds(0);
-
-        g->result = game_result{
-            is_white
-                ? game_outcome::BLACK_WIN
-                : game_outcome::WHITE_WIN,
-            game_end_reason::TIMEOUT
-        };
-
-        return true;
-    }
+    if (settle_timeout(*g, now)) return true;
 
     // a tmp board to validate the move
     chess::Board board = g->board;
@@ -452,9 +361,7 @@ bool game_manager::claim_draw(
 
     if (!reason.has_value()) return false;
 
-    if (g->settings.minutes != 0) {
-        remaining -= std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
-    }
+    update_clock(*g, now);
 
     g->draw_offer.reset();
 
@@ -464,4 +371,242 @@ bool game_manager::claim_draw(
     };
 
     return true;
+}
+
+std::optional<gameid> game_manager::disconnect_forfeit(playerid pid, timestamp deadline) {
+    if (deadline > std::chrono::steady_clock::now()) return std::nullopt;
+
+    for (auto &[gid, g] : games) {
+        if (g.result.has_value()) continue;
+
+        if (g.white != pid && g.black != pid) continue;
+
+        if (deadline < g.curr_turn_started_at) return std::nullopt;
+
+        bool white_disconnected = g.white == pid;
+
+        if (settle_timeout(g, deadline)) return gid;
+
+        update_clock(g, deadline);
+
+        g.result = game_result{
+            white_disconnected
+                ? game_outcome::BLACK_WIN
+                : game_outcome::WHITE_WIN,
+            game_end_reason::DISCONNECT
+        };
+
+        g.draw_offer.reset();
+
+        return gid;
+    }
+
+    return std::nullopt;
+}
+
+std::optional<game_snapshot> game_manager::get_game_snapshot(gameid gid) const {
+    auto it = games.find(gid);
+
+    if (it == games.end()) return std::nullopt;
+
+    const game &g = it->second;
+
+    bool white_turn = g.board.sideToMove() == chess::Color::WHITE;
+
+    auto white_time = g.white_time;
+    auto black_time = g.black_time;
+
+    auto &remaining = white_turn ? white_time : black_time;
+
+    remaining = get_remaining_time(g, std::chrono::steady_clock::now());
+
+    return game_snapshot{
+        g.gid,
+        g.rid,
+        g.settings,
+        g.white,
+        g.black,
+        g.board.getFen(),
+        white_turn,
+        white_time,
+        black_time,
+        g.revision,
+        g.training,
+        g.draw_offer,
+        g.result
+    };
+}
+
+std::optional<std::vector<move_record>>
+game_manager::get_game_history(gameid gid) const {
+    auto it = games.find(gid);
+
+    if (it == games.end()) return std::nullopt;
+
+    return it->second.history;
+}
+
+std::optional<gameid> game_manager::find_game_by_pid(playerid pid) const {
+    for (const auto &[gid, g] : games) {
+        if (g.result.has_value()) continue;
+
+        if (g.white == pid || g.black == pid) return gid;
+    }
+
+    return std::nullopt;
+}
+
+bool game_manager::remove_game(gameid gid) {
+    auto it = games.find(gid);
+
+    if (it == games.end()) return false;
+
+    if (!it->second.result.has_value()) return false;
+
+    games.erase(it);
+
+    return true;
+}
+
+bool game_manager::abort_game(gameid gid) {
+    game *g = find_game_by_gid(gid);
+
+    if (g == nullptr) return false;
+
+    if (g->result.has_value()) return false;
+
+    update_clock(*g, std::chrono::steady_clock::now());
+
+    g->draw_offer.reset();
+
+    g->result = game_result{
+        game_outcome::ABORTED,
+        game_end_reason::ABORTED
+    };
+
+    return true;
+}
+
+bool game_manager::undo_move(gameid gid, playerid pid, uint64_t revision) {
+    game *g = find_game_by_gid(gid);
+
+    if (g == nullptr) return false;
+    if (g->result.has_value()) return false;
+    if (g->revision != revision) return false;
+
+    if (!g->training.has_value()) return false;
+
+    if (g->training->mode != training_mode::ASSISTED) return false;
+
+    if (g->white != pid && g->black != pid) return false;
+
+    bool is_white = g->white == pid;
+
+    bool white_turn = g->board.sideToMove() == chess::Color::WHITE;
+
+    std::size_t count = is_white == white_turn ? 2 : 1;
+
+    if (g->history.size() < count) return false;
+
+    if (is_timeout(*g, std::chrono::steady_clock::now())) return false;
+
+    for (std::size_t i = 0; i < count; i++) {
+        g->board.unmakeMove(g->history.back().move);
+        g->history.pop_back();
+    }
+
+    if (g->history.empty()) {
+        g->white_time = std::chrono::minutes(g->settings.minutes);
+
+        g->black_time = std::chrono::minutes(g->settings.minutes);
+    }
+    else {
+        const auto &record = g->history.back();
+
+        g->white_time = record.white_time;
+        g->black_time = record.black_time;
+    }
+
+    g->curr_turn_started_at = std::chrono::steady_clock::now();
+
+    g->revision++;
+
+    return true;
+}
+
+bool game_manager::can_request_assistance(gameid gid, playerid pid, uint64_t revision) const {
+    auto it = games.find(gid);
+
+    if (it == games.end()) return false;
+
+    const game &g = it->second;
+
+    if (g.result.has_value()) return false;
+
+    if (g.revision != revision) return false;
+
+    if (!g.training.has_value()) return false;
+
+    if (g.training->mode != training_mode::ASSISTED) return false;
+
+    bool white_turn = g.board.sideToMove() == chess::Color::WHITE;
+
+    if ((white_turn ? g.white : g.black) != pid) return false;
+
+    if (is_timeout(g, std::chrono::steady_clock::now())) return false;
+
+    return true;
+}
+
+bool game_manager::is_timeout(const game &g, timestamp now) const {
+    if (g.result.has_value()) return false;
+
+    if (g.settings.minutes == 0) return false;
+
+    return get_remaining_time(g, now) == std::chrono::milliseconds(0);
+}
+
+void game_manager::update_clock(game &g, timestamp now) {
+    if (g.result.has_value()) return;
+
+    bool white_turn = g.board.sideToMove() == chess::Color::WHITE;
+
+    auto &remaining = white_turn ? g.white_time : g.black_time;
+
+    remaining = get_remaining_time(g, now);
+
+    g.curr_turn_started_at = now;
+}
+
+bool game_manager::settle_timeout(game &g, timestamp now) {
+    if (!is_timeout(g, now)) return false;
+
+    bool white_turn = g.board.sideToMove() == chess::Color::WHITE;
+
+    update_clock(g, now);
+
+    g.result = game_result{
+        white_turn
+            ? game_outcome::BLACK_WIN
+            : game_outcome::WHITE_WIN,
+        game_end_reason::TIMEOUT
+    };
+
+    g.draw_offer.reset();
+
+    return true;
+}
+
+std::chrono::milliseconds game_manager::get_remaining_time(const game &g, timestamp now) const {
+    bool white_turn = g.board.sideToMove() == chess::Color::WHITE;
+
+    const auto &remaining = white_turn ? g.white_time : g.black_time;
+
+    if (g.result.has_value() || g.settings.minutes == 0) return remaining;
+
+    auto elapsed = now - g.curr_turn_started_at;
+
+    if (elapsed >= remaining) return std::chrono::milliseconds(0);
+
+    return remaining - std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
 }

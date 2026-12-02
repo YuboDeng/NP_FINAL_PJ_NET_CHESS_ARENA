@@ -7,6 +7,9 @@
 #include <optional>
 #include <unordered_map>
 #include <random>
+#include <vector>
+#include <string>
+#include <cstdint>
 
 enum class training_mode {
     CHALLENGE,
@@ -96,6 +99,28 @@ struct game {
     std::optional<game_result> result = std::nullopt;
 };
 
+struct game_snapshot {
+    gameid gid;
+    std::optional<roomid> rid;
+
+    game_settings settings;
+
+    std::optional<playerid> white;
+    std::optional<playerid> black;
+
+    std::string fen;
+    bool white_turn;
+
+    std::chrono::milliseconds white_time;
+    std::chrono::milliseconds black_time;
+
+    uint64_t revision;
+
+    std::optional<training_settings> training;
+    std::optional<playerid> draw_offer;
+    std::optional<game_result> result;
+};
+
 class game_manager {
     gameid curr_gid = 0;
     std::unordered_map<gameid, game> games;
@@ -108,9 +133,21 @@ class game_manager {
     game *find_game_by_gid(gameid gid);
 
     void check_board_result(game &g);
+
+    // time management helper function
+    std::chrono::milliseconds get_remaining_time(
+        const game &g,
+        timestamp now
+    ) const;
+
+    bool is_timeout(const game &g, timestamp now) const;
+    void update_clock(game &g, timestamp now);
+    bool settle_timeout(game &g, timestamp now);
+
 public:
+    // game creation
     std::optional<gameid> create_game(
-        roomid rid,
+        std::optional<roomid> rid,
         playerid p1,
         playerid p2,
         const game_settings &settings
@@ -123,6 +160,7 @@ public:
         const training_settings &training_setting
     );
 
+    // player actions
     move_result make_move(
         gameid gid,
         std::optional<playerid> pid,
@@ -131,6 +169,20 @@ public:
     );
     
     bool resign(gameid gid, playerid pid);
+
+    bool undo_move(
+        gameid gid,
+        playerid pid,
+        uint64_t revision
+    );
+
+    bool can_request_assistance(
+        gameid gid,
+        playerid pid,
+        uint64_t revision
+    ) const;
+
+    // draw management
     bool offer_draw(gameid gid, playerid pid);
     bool respond_draw(gameid gid, playerid pid, bool accept);
     bool claim_draw(
@@ -140,6 +192,20 @@ public:
         const std::optional<std::string> &uci = std::nullopt
     );
 
-    // application bridge
+    // server events
+    std::optional<gameid> disconnect_forfeit(
+        playerid pid,
+        timestamp deadline
+    );
+
     std::vector<gameid> check_timeout();
+
+    // queries
+    std::optional<game_snapshot> get_game_snapshot(gameid gid) const;
+    std::optional<std::vector<move_record>> get_game_history(gameid gid) const;
+    std::optional<gameid> find_game_by_pid(playerid pid) const;
+
+    // game lifecyle
+    bool remove_game(gameid gid);
+    bool abort_game(gameid gid);
 };

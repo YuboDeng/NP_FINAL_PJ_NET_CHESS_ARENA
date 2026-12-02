@@ -84,7 +84,7 @@ struct room_start_info {
     game_settings settings;
 };
 
-struct room_stats {
+struct room_snapshot {
     room_info info;
     game_settings settings;
     std::optional<gameid> current_game;
@@ -153,6 +153,6 @@ public:
         bool aborted = false
     );
     std::optional<arena_stats> get_arena_stats(roomid rid) const;
-    std::optional<room_stats> get_room_stats(roomid rid) const;
+    std::optional<room_snapshot> get_room_snapshot(roomid rid) const;
     room *find_room_by_pid(playerid pid);
 };

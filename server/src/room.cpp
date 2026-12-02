@@ -463,15 +463,15 @@ std::optional<std::vector<playerid>> room_manager::get_pending_requests(roomid r
     );
 }
 
-std::optional<room_stats>
-room_manager::get_room_stats(roomid rid) const {
+std::optional<room_snapshot>
+room_manager::get_room_snapshot(roomid rid) const {
     auto it = rooms.find(rid);
 
     if (it == rooms.end()) return std::nullopt;
 
     const room &r = it->second;
 
-    return room_stats{
+    return room_snapshot{
         room_info{
             r.rid,
             r.owner,
