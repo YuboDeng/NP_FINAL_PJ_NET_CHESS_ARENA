@@ -84,6 +84,8 @@ void tcp_serv::run() {
     fd_set rset, wset;
 
     while (true) {
+        cleanup_connections();
+
         FD_ZERO(&rset);
         FD_ZERO(&wset);
 
@@ -92,15 +94,19 @@ void tcp_serv::run() {
         int n, maxfdp1 = listenfd + 1;
 
         for (auto &[id, conn] : connections) {
+            if (conn.closing) continue;
+
             FD_SET(conn.connfd, &rset);
 
             if (!conn.tx_buffer.empty()) FD_SET(conn.connfd, &wset);
+
             if (conn.connfd >= maxfdp1) maxfdp1 = conn.connfd + 1;
         }
 
         timeval timeout{1, 0};
 
         if ((n = select(maxfdp1, &rset, &wset, nullptr, &timeout)) < 0) {
+
             if (errno == EINTR) continue;
 
             throw std::system_error(
@@ -112,37 +118,21 @@ void tcp_serv::run() {
 
         if (n == 0) continue;
 
-        if (FD_ISSET(listenfd, &rset)) accept_connections();
-
-        for (auto it = connections.begin(); it != connections.end();) {
-            auto &[id, conn] = *it;
+        for (auto &[id, conn] : connections) {
+            if (conn.closing) continue;
 
             if (FD_ISSET(conn.connfd, &rset)) {
-                if (!handle_readable(conn)) {
-                    connid disconnected_id = conn.id;
-
-                    close(conn.connfd);
-                    it = connections.erase(it);
-                    handle_disconnect(disconnected_id);
-
-                    continue;
-                }
+                if (!handle_readable(conn)) conn.closing = true;
             }
+
+            if (conn.closing) continue;
 
             if (FD_ISSET(conn.connfd, &wset)) {
-                if (!handle_writable(conn)) {
-                    connid disconnected_id = conn.id;
-
-                    close(conn.connfd);
-                    it = connections.erase(it);
-                    handle_disconnect(disconnected_id);
-
-                    continue;
-                }
+                if (!handle_writable(conn)) conn.closing = true;
             }
-
-            it++;
         }
+
+        if (FD_ISSET(listenfd, &rset)) accept_connections();
     }
 }
 
@@ -210,7 +200,8 @@ bool tcp_serv::handle_readable(connection &conn) {
 void tcp_serv::process_buf(connection &conn) {
     std::size_t pos;
 
-    while ((pos = conn.rx_buffer.find('\n')) != std::string::npos) {
+    while (!conn.closing && (pos = conn.rx_buffer.find('\n')) != std::string::npos) {
+
         std::string msg = conn.rx_buffer.substr(0, pos + 1);
         conn.rx_buffer.erase(0, pos + 1);
 
@@ -248,7 +239,40 @@ bool tcp_serv::prepare_msg(connid id, const std::string &msg) {
     if (it == connections.end()) return false;
 
     connection &conn = it->second;
+
+    if (conn.closing) return false;
+
     conn.tx_buffer.append(msg);
 
     return true;
+}
+
+bool tcp_serv::request_disconnect(connid id) {
+    auto it = connections.find(id);
+
+    if (it == connections.end()) return false;
+
+    it->second.closing = true;
+
+    return true;
+}
+
+void tcp_serv::cleanup_connections() {
+    for (auto it = connections.begin(); it != connections.end();) {
+
+        auto &conn = it->second;
+
+        if (!conn.closing) {
+            it++;
+            continue;
+        }
+
+        connid id = conn.id;
+
+        close(conn.connfd);
+
+        it = connections.erase(it);
+
+        handle_disconnect(id);
+    }
 }

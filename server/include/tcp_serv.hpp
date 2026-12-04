@@ -13,6 +13,8 @@ struct connection {
 
     std::string rx_buffer;
     std::string tx_buffer;
+
+    bool closing = false;
 };
 
 class tcp_serv {
@@ -25,12 +27,17 @@ class tcp_serv {
     void process_buf(connection &conn);
     bool handle_writable(connection &conn); // false if a connection need to be closed
 
+    // deferred cleanup
+    void cleanup_connections();
+
 protected:
     bool prepare_msg(connid id, const std::string &msg); // true if succes else connid DNE
 
     virtual void handle_msg(connid id, const std::string &msg) = 0;
     virtual void handle_disconnect(connid id) = 0;
     virtual void handle_tick() = 0;
+
+    bool request_disconnect(connid id);
 
 public:
     tcp_serv(std::uint16_t port);

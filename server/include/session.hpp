@@ -45,5 +45,18 @@ public:
 
     std::optional<playerid> logout(connid cid);
     std::optional<playerid> disconnect(connid cid);
-    std::vector<playerid> expire_sessions();
+    
+    // clean the remaining data (defer clean)
+    static constexpr auto reconnect_timeout = std::chrono::seconds(60);
+    std::vector<session> get_expired_sessions() const;
+    bool remove_session(playerid pid);
+
+    // app bridge 
+    // cid->pid
+    // tcp serv calls handle_msg(connid id, const std::string &msg);
+    // game calls make_move(gid, pid, revision, uci);
+    std::optional<session> get_session_by_cid(connid cid);
+
+    // pid -> cid
+    std::optional<session> get_session_by_pid(playerid pid) const;
 };

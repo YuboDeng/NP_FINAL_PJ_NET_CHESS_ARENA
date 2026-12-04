@@ -1,5 +1,6 @@
 
 #include "session.hpp"
+#include <algorithm>
 
 std::optional<login_result> session_manager::login(
     connid cid, userid uid, const std::string &username
@@ -13,6 +14,11 @@ std::optional<login_result> session_manager::login(
     session *s = find_player_by_uid(uid);
 
     if (s != nullptr) {
+        
+        if (s->disconnected_at.has_value() &&
+            std::chrono::steady_clock::now() - *s->disconnected_at >= reconnect_timeout)
+                return std::nullopt;
+            
         std::optional<connid> old_cid = s->cid;
 
         s->cid = cid;
@@ -82,21 +88,54 @@ std::optional<playerid> session_manager::disconnect(connid cid) {
     return s->pid;
 }
 
-std::vector<playerid> session_manager::expire_sessions() {
-    std::vector<playerid> expired;
+std::vector<session>
+session_manager::get_expired_sessions() const {
+    std::vector<session> expired;
 
     auto now = std::chrono::steady_clock::now();
 
-    for (auto it = sessions.begin(); it != sessions.end();) {
-        session &s = it->second;
-
+    for (const auto &[pid, s] : sessions) {
         if (s.disconnected_at.has_value() &&
-            now - s.disconnected_at.value() >= std::chrono::seconds(60)) {
-            expired.emplace_back(s.pid);
-            it = sessions.erase(it);
+            now - *s.disconnected_at >= reconnect_timeout) {
+
+            expired.emplace_back(s);
         }
-        else it++;
     }
 
+    // eariest first 
+    std::sort(
+        expired.begin(),
+        expired.end(),
+        [](const session &a, const session &b) {
+            if (a.disconnected_at != b.disconnected_at)
+                return a.disconnected_at < b.disconnected_at;
+
+            return a.pid < b.pid;
+        }
+    );
+
     return expired;
+}
+
+bool session_manager::remove_session(playerid pid) {
+    return sessions.erase(pid) != 0;
+}
+
+std::optional<session>
+session_manager::get_session_by_cid(connid cid) {
+    auto *s = find_player_by_cid(cid);
+
+    if (s == nullptr) return std::nullopt;
+
+    return *s;
+}
+
+std::optional<session>
+session_manager::get_session_by_pid(playerid pid) const {
+    auto it = sessions.find(pid);
+
+    if (it == sessions.end())
+        return std::nullopt;
+
+    return it->second;
 }
