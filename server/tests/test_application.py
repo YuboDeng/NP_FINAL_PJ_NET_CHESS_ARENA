@@ -749,5 +749,837 @@ class ApplicationTests(unittest.TestCase):
         self.leave_room(a, rid, pa, "Owner")
 
 
+    # Owner Operations Integration
+    def transfer_owner(self, owner, rid, old_pid, new_pid, observers=(), **extra):
+        owner.send({"type": "transfer_owner", "pid": new_pid, **extra})
+        event = {"type": "owner_changed", "rid": rid,
+                 "old_owner": old_pid, "new_owner": new_pid}
+        self.assertEqual(owner.receive(), event)
+        state = self.receive_room_state(owner, rid)
+        self.assertEqual(state["owner"], new_pid)
+        self.assertEqual(owner.receive(), {"type": "transfer_owner", "success": True,
+                                           "rid": rid, "owner": new_pid})
+        for c in observers:
+            self.assertEqual(c.receive(), event)
+            self.assertEqual(self.receive_room_state(c, rid), state)
+        return state
+
+    def owner_mutation(self, owner, expected_rid, kind, observers=(), **fields):
+        owner.send({"type": kind, **fields})
+        state = self.receive_room_state(owner, expected_rid)
+        self.assertEqual(owner.receive(), {"type": kind, "success": True, "rid": expected_rid})
+        for c in observers:
+            self.assertEqual(self.receive_room_state(c, expected_rid), state)
+        return state
+
+    def test_40_explicit_owner_transfer(self):
+        a, b, c, outsider = (self.client() for _ in range(4))
+        pa, pb, pc, po = (self.login(x, name) for x, name in
+                          zip((a, b, c, outsider), ("Alice", "Bob", "Charlie", "Outsider")))
+        rid = self.create_room(a, mode="manual")
+        other_rid = self.create_room(outsider)
+        self.join_room(b, rid, pb, "Bob", (a,))
+        self.join_room(c, rid, pc, "Charlie", (a, b))
+        before = self.owner_mutation(a, rid, "assign_players", (b, c), p1=pa, p2=pc)
+        after = self.transfer_owner(a, rid, pa, pb, (b, c))
+        self.assertEqual(after, {**before, "owner": pb})
+        self.assertEqual(self.get_room_state(outsider)["owner"], po)
+        self.assert_error(a.request({"type": "transfer_owner", "pid": pc}),
+                          "transfer_owner", "not_room_owner")
+        self.transfer_owner(b, rid, pb, pa, (a, c))
+        self.leave_room(c, rid, pc, "Charlie", (a, b))
+        self.leave_room(b, rid, pb, "Bob", (a,))
+        self.leave_room(a, rid, pa, "Alice")
+        self.leave_room(outsider, other_rid, po, "Outsider")
+
+    def test_41_transfer_pending_requests(self):
+        a, b, c = self.client(), self.client(), self.client()
+        pa, pb, pc = (self.login(x, n) for x, n in zip((a,b,c), ("Owner", "Successor", "Applicant")))
+        rid = self.create_room(a, is_private=True)
+        self.submit_join_request(b, a, rid, pb, "Successor")
+        self.approve_request(a, b, rid, pb, "Successor")
+        self.submit_join_request(c, a, rid, pc, "Applicant")
+        self.transfer_owner(a, rid, pa, pb, (b,))
+        self.assert_error(a.request({"type": "get_pending_requests"}),
+                          "get_pending_requests", "not_room_owner")
+        self.assertEqual(set(self.pending_requests(b, rid)), {pc})
+        self.approve_request(b, c, rid, pc, "Applicant", (a,))
+        self.leave_room(c, rid, pc, "Applicant", (a,b))
+        self.leave_room(a, rid, pa, "Owner", (b,))
+        self.leave_room(b, rid, pb, "Successor")
+
+    def test_42_change_settings_and_broadcast(self):
+        a, b, outsider = self.client(), self.client(), self.client()
+        pa, pb = self.login(a, "Alice"), self.login(b, "Bob")
+        self.login(outsider, "Outsider")
+        for mode in ("casual", "manual", "rotation"):
+            with self.subTest(mode=mode):
+                rid = self.create_room(a, mode=mode)
+                before = self.join_room(b, rid, pb, "Bob", (a,))
+                for minutes, rated in ((1,True),(3,False),(5,True),(10,False)):
+                    state = self.owner_mutation(a, rid, "change_game_settings", (b,),
+                                                minutes=minutes, rated=rated)
+                    self.assertEqual(state, {**before, "settings": {"minutes": minutes, "rated": rated}})
+                    self.assertEqual(self.get_room_state(b), state)
+                self.assert_error(a.request({"type": "change_game_settings", "minutes": 10, "rated": False}),
+                                  "change_game_settings", "change_game_settings_failed")
+                self.assertEqual(self.get_room_state(a), state)
+                self.assertEqual(self.room_list(outsider)[rid]["mode"], mode)
+                self.leave_room(b, rid, pb, "Bob", (a,))
+                self.leave_room(a, rid, pa, "Alice")
+
+    def test_43_manual_assignment_and_reassignment(self):
+        a,b,c = self.client(), self.client(), self.client()
+        pa,pb,pc = (self.login(x,n) for x,n in zip((a,b,c),("Alice","Bob","Charlie")))
+        rid = self.create_room(a, mode="manual")
+        self.join_room(b, rid, pb, "Bob", (a,))
+        before = self.join_room(c, rid, pc, "Charlie", (a,b))
+        for p1,p2 in ((pb,pc),(pa,pb)):
+            state = self.owner_mutation(a, rid, "assign_players", (b,c), p1=p1,p2=p2)
+            expected = [{"pid": p, "ready": False} for p in sorted((p1,p2))]
+            self.assertEqual(state, {**before, "players": expected})
+            self.assertEqual(self.room_list(c)[rid]["player_count"], 2)
+            self.assertEqual(self.get_room_state(b), state)
+        self.leave_room(c, rid, pc, "Charlie", (a,b))
+        self.leave_room(b, rid, pb, "Bob", (a,))
+        self.leave_room(a, rid, pa, "Alice")
+
+    def test_44_owner_authorization_and_cross_room_isolation(self):
+        a,b,c,anon = (self.client() for _ in range(4))
+        pa,pb,pc = (self.login(x,n) for x,n in zip((a,b,c),("Alice","Bob","Charlie")))
+        rid = self.create_room(a, mode="manual")
+        before = self.join_room(b, rid, pb, "Bob", (a,))
+        requests = [{"type":"transfer_owner","pid":pb},
+                    {"type":"change_game_settings","minutes":3,"rated":True},
+                    {"type":"assign_players","p1":pa,"p2":pb}]
+        for req in requests:
+            kind = req["type"]
+            self.assert_error(anon.request(req),kind,"not_logged_in")
+            self.assert_error(c.request(req),kind,"not_in_room")
+            self.assert_error(b.request({**req,"pid":pa,"rid":rid}),kind,"not_room_owner")
+        other = self.create_room(c, mode="manual")
+        other_before = self.get_room_state(c)
+        self.assert_error(a.request({"type":"transfer_owner","pid":pc,"rid":other}),
+                          "transfer_owner","transfer_owner_failed")
+        self.assert_error(a.request({"type":"assign_players","p1":pb,"p2":pc,"rid":other}),
+                          "assign_players","assign_players_failed")
+        # A valid mutation with an extraneous rid still applies only to caller's room.
+        state = self.owner_mutation(a,rid,"change_game_settings",(b,),minutes=5,rated=False, rid=other)
+        self.assertEqual(state,{**before,"settings":{"minutes":5,"rated":False}})
+        self.assertEqual(self.get_room_state(c),other_before)
+        self.leave_room(b,rid,pb,"Bob",(a,))
+        self.leave_room(a,rid,pa,"Alice")
+        self.leave_room(c,other,pc,"Charlie")
+
+    def test_45_invalid_owner_requests(self):
+        a,b = self.client(),self.client()
+        pa,pb = self.login(a,"Alice"),self.login(b,"Bob")
+        rid = self.create_room(a, mode="manual")
+        before = self.join_room(b,rid,pb,"Bob",(a,))
+        for bad in (-1,1.0,"1",True,None,2**64):
+            with self.subTest(pid=bad):
+                self.assert_error(a.request({"type":"transfer_owner","pid":bad}),"transfer_owner","invalid_pid")
+                for key in ("p1","p2"):
+                    req={"type":"assign_players","p1":pa,"p2":pb,key:bad}
+                    self.assert_error(a.request(req),"assign_players","invalid_pid")
+        for bad in (0,2,60,-1,5.0,"5",True,None,2**64):
+            self.assert_error(a.request({"type":"change_game_settings","minutes":bad,"rated":False}),
+                              "change_game_settings","invalid_minutes")
+        for req in ({"type":"transfer_owner"},{"type":"assign_players","p1":pa},
+                    {"type":"change_game_settings","minutes":5},
+                    {"type":"change_game_settings","minutes":5,"rated":"true"}):
+            self.assert_error(a.request(req),"error","invalid_request")
+        self.assert_error(a.request({"type":"transfer_owner","pid":pa}),"transfer_owner","transfer_owner_failed")
+        self.assert_error(a.request({"type":"assign_players","p1":pb,"p2":pb}),"assign_players","assign_players_failed")
+        self.assertEqual(self.get_room_state(a),before)
+        self.assertEqual(self.get_room_state(b),before)
+        self.leave_room(b,rid,pb,"Bob",(a,))
+        self.leave_room(a,rid,pa,"Alice")
+
+    def test_46_owner_mode_restrictions(self):
+        a,b = self.client(),self.client()
+        pa,pb = self.login(a,"Alice"),self.login(b,"Bob")
+        for mode in ("casual","arena","rotation"):
+            with self.subTest(mode=mode):
+                rid=self.create_room(a,mode=mode)
+                before=self.join_room(b,rid,pb,"Bob",(a,))
+                self.assert_error(a.request({"type":"assign_players","p1":pa,"p2":pb}),
+                                  "assign_players","assign_players_failed")
+                if mode=="arena":
+                    self.assert_error(a.request({"type":"change_game_settings","minutes":5,"rated":True}),
+                                      "change_game_settings","change_game_settings_failed")
+                self.assertEqual(self.get_room_state(a),before)
+                self.assertEqual(self.get_room_state(b),before)
+                self.leave_room(b,rid,pb,"Bob",(a,))
+                self.leave_room(a,rid,pa,"Alice")
+
+
+    # Seat & Queue Integration.
+    def assert_seats(self, state, players, queue=()):
+        self.assertEqual(state['players'], [
+            {'pid': pid, 'ready': ready} for pid, ready in sorted(players.items())
+        ])
+        self.assertEqual(state['waiting_queue'], list(queue))
+        self.assertIsNone(state['current_game'])
+        self.assertLessEqual(len(state['players']), 2)
+        self.assertEqual(len(queue), len(set(queue)))
+        self.assertTrue(set(players).isdisjoint(queue))
+        self.assertTrue((set(players) | set(queue)).issubset(
+            {m['pid'] for m in state['members']}))
+
+    def test_47_casual_seat_capacity_and_replacement(self):
+        a,b,c = (self.client() for _ in range(3))
+        pa,pb,pc = (self.login(x,n) for x,n in zip((a,b,c),('Alice','Bob','Charlie')))
+        rid = self.create_room(a)
+        self.join_room(b,rid,pb,'Bob',(a,))
+        self.join_room(c,rid,pc,'Charlie',(a,b))
+        state = self.owner_mutation(a,rid,'take_seat',(b,c))
+        self.assert_seats(state,{pa:False})
+        self.assert_error(a.request({'type':'take_seat'}),'take_seat','take_seat_failed')
+        state = self.owner_mutation(b,rid,'take_seat',(a,c))
+        self.assert_seats(state,{pa:False,pb:False})
+        self.assert_error(c.request({'type':'take_seat'}),'take_seat','take_seat_failed')
+        self.assert_error(c.request({'type':'leave_seat'}),'leave_seat','leave_seat_failed')
+        state = self.owner_mutation(a,rid,'set_ready',(b,c),ready=True)
+        self.assert_seats(state,{pa:True,pb:False})
+        state = self.owner_mutation(b,rid,'leave_seat',(a,c))
+        self.assert_seats(state,{pa:True})
+        self.assertIn(pb,{m['pid'] for m in state['members']})
+        self.assert_error(b.request({'type':'leave_seat'}),'leave_seat','leave_seat_failed')
+        state = self.owner_mutation(c,rid,'take_seat',(a,b))
+        self.assert_seats(state,{pa:True,pc:False})
+        self.assertEqual(self.room_list(b)[rid]['player_count'],2)
+        self.assertEqual(self.get_room_state(b),state)
+        self.leave_room(c,rid,pc,'Charlie',(a,b))
+        self.leave_room(b,rid,pb,'Bob',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+
+    def test_48_ready_toggle_and_settings_reset(self):
+        a,b,c = (self.client() for _ in range(3))
+        pa,pb,pc = (self.login(x,n) for x,n in zip((a,b,c),('Alice','Bob','Charlie')))
+        rid = self.create_room(a)
+        self.join_room(b,rid,pb,'Bob',(a,))
+        self.join_room(c,rid,pc,'Charlie',(a,b))
+        self.assert_error(c.request({'type':'set_ready','ready':True}),'set_ready','set_ready_failed')
+        self.owner_mutation(a,rid,'take_seat',(b,c))
+        self.owner_mutation(b,rid,'take_seat',(a,c))
+        for ready in (True,False,True):
+            state = self.owner_mutation(a,rid,'set_ready',(b,c),ready=ready)
+            self.assert_seats(state,{pa:ready,pb:False})
+        # A rejected settings change must not reset readiness.
+        self.assert_error(a.request({'type':'change_game_settings','minutes':10,'rated':False}),
+                          'change_game_settings','change_game_settings_failed')
+        self.assertEqual(self.get_room_state(b),state)
+        state = self.owner_mutation(a,rid,'change_game_settings',(b,c),minutes=3,rated=True)
+        self.assert_seats(state,{pa:False,pb:False})
+        self.assertEqual(state['settings'],{'minutes':3,'rated':True})
+        self.leave_room(c,rid,pc,'Charlie',(a,b))
+        self.leave_room(b,rid,pb,'Bob',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+
+    def test_49_manual_seat_rules_and_ready_reset(self):
+        a,b,c = (self.client() for _ in range(3))
+        pa,pb,pc = (self.login(x,n) for x,n in zip((a,b,c),('Alice','Bob','Charlie')))
+        rid = self.create_room(a,mode='manual')
+        self.join_room(b,rid,pb,'Bob',(a,))
+        self.join_room(c,rid,pc,'Charlie',(a,b))
+        for kind in ('take_seat','join_queue','leave_queue'):
+            self.assert_error(b.request({'type':kind}),kind,kind+'_failed')
+        self.owner_mutation(a,rid,'assign_players',(b,c),p1=pa,p2=pb)
+        self.owner_mutation(a,rid,'set_ready',(b,c),ready=True)
+        state = self.owner_mutation(a,rid,'assign_players',(b,c),p1=pa,p2=pc)
+        self.assert_seats(state,{pa:False,pc:False})
+        self.assert_error(b.request({'type':'set_ready','ready':True}),'set_ready','set_ready_failed')
+        state = self.owner_mutation(c,rid,'leave_seat',(a,b))
+        self.assert_seats(state,{pa:False})
+        self.assert_error(c.request({'type':'take_seat'}),'take_seat','take_seat_failed')
+        self.leave_room(c,rid,pc,'Charlie',(a,b))
+        self.leave_room(b,rid,pb,'Bob',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+
+    def test_50_arena_rotation_fifo_and_cancel(self):
+        for mode in ('arena','rotation'):
+            with self.subTest(mode=mode):
+                clients = [self.client() for _ in range(5)]
+                names = ['Alice','Bob','Charlie','David','Eric']
+                pids = [self.login(c,n) for c,n in zip(clients,names)]
+                a,b,c,d,e = clients
+                pa,pb,pc,pd,pe = pids
+                rid = self.create_room(a,mode=mode)
+                for i in range(1,len(clients)):
+                    self.join_room(clients[i],rid,pids[i],names[i],tuple(clients[:i]))
+                def mutate(actor, kind, **fields):
+                    return self.owner_mutation(actor,rid,kind,
+                                               tuple(x for x in clients if x is not actor),**fields)
+                self.assert_error(a.request({'type':'take_seat'}),'take_seat','take_seat_failed')
+                state = mutate(a,'join_queue')
+                self.assert_seats(state,{pa:False})
+                state = mutate(b,'join_queue')
+                self.assert_seats(state,{pa:False,pb:False})
+                self.assert_error(a.request({'type':'join_queue'}),'join_queue','join_queue_failed')
+                self.assert_error(a.request({'type':'leave_queue'}),'leave_queue','leave_queue_failed')
+                state = mutate(c,'join_queue')
+                self.assert_seats(state,{pa:False,pb:False},[pc])
+                mutate(d,'join_queue')
+                state = mutate(e,'join_queue')
+                self.assert_seats(state,{pa:False,pb:False},[pc,pd,pe])
+                self.assert_error(d.request({'type':'join_queue'}),'join_queue','join_queue_failed')
+                self.assert_error(d.request({'type':'set_ready','ready':True}),'set_ready','set_ready_failed')
+                state = mutate(d,'leave_queue')
+                self.assert_seats(state,{pa:False,pb:False},[pc,pe])
+                self.assert_error(d.request({'type':'leave_queue'}),'leave_queue','leave_queue_failed')
+                state = mutate(d,'join_queue')
+                self.assert_seats(state,{pa:False,pb:False},[pc,pe,pd])
+                mutate(a,'set_ready',ready=True)
+                state = mutate(b,'leave_seat')
+                self.assert_seats(state,{pa:True,pc:False},[pe,pd])
+                state = mutate(a,'leave_seat')
+                self.assert_seats(state,{pc:False,pe:False},[pd])
+                self.assertEqual(self.get_room_state(d),state)
+                for i in range(4,-1,-1):
+                    self.leave_room(clients[i],rid,pids[i],names[i],tuple(clients[:i]))
+
+    def test_51_leave_room_removes_queue_and_fills_seats(self):
+        a,b,c,d,e = clients = [self.client() for _ in range(5)]
+        names = ['Alice','Bob','Charlie','David','Eric']
+        pa,pb,pc,pd,pe = pids = [self.login(x,n) for x,n in zip(clients,names)]
+        rid = self.create_room(a,mode='rotation')
+        for i in range(1,5):
+            self.join_room(clients[i],rid,pids[i],names[i],tuple(clients[:i]))
+        for actor in clients:
+            state = self.owner_mutation(actor,rid,'join_queue',tuple(x for x in clients if x is not actor))
+        self.assert_seats(state,{pa:False,pb:False},[pc,pd,pe])
+        state = self.leave_room(c,rid,pc,'Charlie',(a,b,d,e))
+        self.assert_seats(state,{pa:False,pb:False},[pd,pe])
+        state = self.leave_room(b,rid,pb,'Bob',(a,d,e))
+        self.assert_seats(state,{pa:False,pd:False},[pe])
+        state = self.leave_room(d,rid,pd,'David',(a,e))
+        self.assert_seats(state,{pa:False,pe:False})
+        self.assertEqual(self.room_list(a)[rid]['member_count'],2)
+        self.leave_room(e,rid,pe,'Eric',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+        self.assertNotIn(rid,self.room_list(c))
+
+    def test_52_seat_authentication_and_forged_identity(self):
+        a,b,c,anon = (self.client() for _ in range(4))
+        pa,pb,pc = (self.login(x,n) for x,n in zip((a,b,c),('Alice','Bob','Charlie')))
+        rid = self.create_room(a)
+        self.join_room(b,rid,pb,'Bob',(a,))
+        for kind in ('take_seat','leave_seat','join_queue','leave_queue','set_ready'):
+            req = {'type':kind,'pid':pa,'rid':rid,'ready':True}
+            self.assert_error(anon.request(req),kind,'not_logged_in')
+            self.assert_error(c.request(req),kind,'not_in_room')
+        other = self.create_room(c)
+        other_before = self.get_room_state(c)
+        state = self.owner_mutation(b,rid,'take_seat',(a,),pid=pa,rid=other)
+        self.assert_seats(state,{pb:False})
+        self.assert_error(a.request({'type':'set_ready','ready':True,'pid':pb}),
+                          'set_ready','set_ready_failed')
+        state = self.owner_mutation(b,rid,'set_ready',(a,),ready=True,pid=pa,rid=other)
+        self.assert_seats(state,{pb:True})
+        self.assert_error(a.request({'type':'leave_seat','pid':pb}),'leave_seat','leave_seat_failed')
+        self.assertEqual(self.get_room_state(a),state)
+        self.assertEqual(self.get_room_state(c),other_before)
+        self.leave_room(b,rid,pb,'Bob',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+        self.leave_room(c,other,pc,'Charlie')
+
+    def test_53_invalid_ready_requests_and_casual_queue_restrictions(self):
+        a,b = self.client(),self.client()
+        pa,pb = self.login(a,'Alice'),self.login(b,'Bob')
+        rid = self.create_room(a)
+        self.join_room(b,rid,pb,'Bob',(a,))
+        before = self.owner_mutation(a,rid,'take_seat',(b,))
+        for kind in ('join_queue','leave_queue'):
+            self.assert_error(b.request({'type':kind}),kind,kind+'_failed')
+        for bad in (0,1,-1,1.0,'true',None,[],{}):
+            with self.subTest(ready=bad):
+                self.assert_error(a.request({'type':'set_ready','ready':bad}),'error','invalid_request')
+        self.assert_error(a.request({'type':'set_ready'}),'error','invalid_request')
+        self.assertEqual(self.get_room_state(a),before)
+        self.assertEqual(self.get_room_state(b),before)
+        self.leave_room(b,rid,pb,'Bob',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+
+    # Game integration: exact event order, random colors, server-authoritative state.
+    INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+
+    def game_room(self, n=2, mode='casual', minutes=10, rated=False):
+        clients = [self.client() for _ in range(n)]
+        names = ['GamePlayer' + str(i) for i in range(n)]
+        pids = [self.login(c, name) for c, name in zip(clients, names)]
+        rid = self.create_room(clients[0], mode=mode, minutes=minutes, rated=rated)
+        for i in range(1, n):
+            self.join_room(clients[i], rid, pids[i], names[i], clients[:i])
+        if mode == 'manual':
+            self.owner_mutation(clients[0], rid, 'assign_players', clients[1:],
+                                p1=pids[0], p2=pids[1])
+        else:
+            for c in clients[:2] if mode == 'casual' else clients:
+                self.owner_mutation(c, rid, 'take_seat' if mode == 'casual' else 'join_queue',
+                                    [x for x in clients if x is not c])
+        return clients, pids, names, rid
+
+    def cleanup_game_room(self, clients, pids, names, rid):
+        for i in reversed(range(len(clients))):
+            self.leave_room(clients[i], rid, pids[i], names[i], clients[:i])
+
+    def validate_game_state(self, state, gid, rid):
+        self.assertEqual(set(state), {'type','gid','rid','settings','white','black','fen',
+                         'white_turn','white_time','black_time','revision','training',
+                         'draw_offer','result'})
+        self.assertEqual(state['type'], 'game_state')
+        self.assertEqual(state['gid'], gid)
+        self.assertEqual(state['rid'], rid)
+        self.assertIs(type(state['gid']), int)
+        self.assertIs(type(state['revision']), int)
+        self.assertGreaterEqual(state['revision'], 0)
+        self.assertIs(type(state['white_turn']), bool)
+        self.assertEqual(len(state['fen'].split()), 6)
+        self.assertEqual(state['fen'].split()[1], 'w' if state['white_turn'] else 'b')
+        for key in ('white_time','black_time'):
+            self.assertIs(type(state[key]), int)
+            self.assertGreaterEqual(state[key], 0)
+            self.assertLessEqual(state[key], state['settings']['minutes'] * 60000)
+        self.assertIsNone(state['training'])
+        self.assertNotEqual(state['white'], state['black'])
+        self.assertIs(type(state['white']), int)
+        self.assertIs(type(state['black']), int)
+        return state
+
+    def start_game(self, clients, pids, rid, seats=None, minutes=10):
+        first, second = seats if seats is not None else (clients[0], clients[1])
+        self.owner_mutation(first, rid, 'set_ready', [c for c in clients if c is not first], ready=True)
+        second.send({'type':'set_ready','ready':True})
+        expected = None
+        for c in clients:
+            before = self.receive_room_state(c, rid)
+            self.assertIsNone(before['current_game'])
+            self.assertEqual({p['pid']:p['ready'] for p in before['players']},
+                             {pids[clients.index(first)]:True,pids[clients.index(second)]:True})
+            event = c.receive()
+            self.assertEqual(event.get('type'), 'game_started')
+            self.assertEqual(event.get('rid'), rid)
+            gid = event['gid']
+            after = self.receive_room_state(c, rid)
+            self.assertEqual(after['current_game'], gid)
+            state = self.validate_game_state(c.receive(), gid, rid)
+            self.assertEqual(state['settings'], {'minutes':minutes,'rated':False})
+            self.assertEqual({state['white'],state['black']},
+                             {pids[clients.index(first)],pids[clients.index(second)]})
+            self.assertEqual(state['fen'], self.INITIAL_FEN)
+            self.assertEqual(state['revision'], 0)
+            self.assertTrue(state['white_turn'])
+            self.assertIsNone(state['result'])
+            self.assertIsNone(state['draw_offer'])
+            self.assertEqual(state['black_time'], minutes * 60000)
+            if expected is not None:
+                self.assertEqual(state, expected)
+            expected = state
+            if c is second:
+                self.assertEqual(c.receive(), {'type':'set_ready','success':True,'rid':rid})
+        return expected
+
+    def game_query(self, c, state):
+        r = c.request({'type':'get_game_state','gid':state['gid']})
+        self.assertIs(r.pop('success', None), True, r)
+        self.assertEqual(r.pop('type'), 'get_game_state')
+        r['type'] = 'game_state'
+        self.validate_game_state(r, state['gid'], state['rid'])
+        for key in ('gid','rid','settings','white','black','fen','white_turn','revision','training','draw_offer','result'):
+            self.assertEqual(r[key], state[key], key)
+        for key in ('white_time','black_time'):
+            self.assertLessEqual(r[key], state[key])
+        return r
+
+    def history_query(self, c, state, expected_moves):
+        r = c.request({'type':'get_game_history','gid':state['gid']})
+        self.assertEqual(r.get('type'), 'get_game_history')
+        self.assertIs(r.get('success'), True, r)
+        self.assertEqual(r['gid'], state['gid'])
+        self.assertEqual(r['revision'], state['revision'])
+        self.assertEqual(r['ply'], len(expected_moves))
+        self.assertEqual([m['uci'] for m in r['history']], expected_moves)
+        prior = [state['settings']['minutes'] * 60000] * 2
+        for m in r['history']:
+            self.assertEqual(set(m), {'uci','white_time','black_time'})
+            for i,k in enumerate(('white_time','black_time')):
+                self.assertIs(type(m[k]), int)
+                self.assertGreaterEqual(m[k], 0)
+                self.assertLessEqual(m[k], prior[i])
+                prior[i] = m[k]
+        return r['history']
+
+    def actor_for_turn(self, clients, pids, state):
+        return clients[pids.index(state['white'] if state['white_turn'] else state['black'])]
+
+    def receive_final(self, clients, state, outcome, reason, moves, actor=None, reply_type=None, reply=None):
+        final_state = final_room = final_message = None
+        for c in clients:
+            gs = self.validate_game_state(c.receive(), state['gid'], state['rid'])
+            self.assertEqual(gs['result'], {'outcome':outcome,'reason':reason})
+            self.assertIsNone(gs['draw_offer'])
+            event = c.receive()
+            self.assertEqual(event['type'], 'game_finished')
+            self.assertEqual({k:event[k] for k in gs if k != 'type'},
+                             {k:v for k,v in gs.items() if k != 'type'})
+            self.assertIsNone(event['rating'])
+            self.assertEqual(event['ply'], len(moves))
+            self.assertEqual([m['uci'] for m in event['history']], moves)
+            for m in event['history']:
+                self.assertEqual(set(m), {'uci','white_time','black_time'})
+                self.assertGreaterEqual(m['white_time'], 0)
+                self.assertGreaterEqual(m['black_time'], 0)
+            room = self.receive_room_state(c, state['rid'])
+            self.assertIsNone(room['current_game'])
+            self.assertTrue(all(not p['ready'] for p in room['players']))
+            if final_state is not None:
+                self.assertEqual(gs, final_state)
+                self.assertEqual(event, final_message)
+                self.assertEqual(room, final_room)
+            final_state, final_room, final_message = gs, room, event
+            if c is actor:
+                self.assertEqual(c.receive(), reply if reply is not None else
+                                 {'type':reply_type,'success':True,'gid':state['gid']})
+        for c in clients:
+            for kind in ('get_game_state','get_game_history'):
+                self.assert_error(c.request({'type':kind,'gid':state['gid']}),kind,'game_not_accessible')
+        return final_state, final_room, final_message
+
+    def play_move(self, clients, pids, state, uci, terminal=None, moves=None):
+        actor = self.actor_for_turn(clients, pids, state)
+        pid = pids[clients.index(actor)]
+        gid = state['gid']
+        rev = state['revision'] + 1
+        actor.send({'type':'make_move','gid':gid,'revision':state['revision'],'uci':uci})
+        updated = None
+        for c in clients:
+            event = c.receive()
+            self.assertEqual({k:event[k] for k in ('type','gid','pid','uci','revision')},
+                             {'type':'move_made','gid':gid,'pid':pid,'uci':uci,'revision':rev})
+            self.assertGreaterEqual(event['white_time'], 0)
+            self.assertGreaterEqual(event['black_time'], 0)
+            if terminal is None:
+                gs = self.validate_game_state(c.receive(),gid,state['rid'])
+                self.assertIsNone(gs['result'])
+                self.assertEqual(gs['revision'],rev)
+                self.assertNotEqual(gs['fen'],state['fen'])
+                self.assertNotEqual(gs['white_turn'],state['white_turn'])
+                if updated is not None:
+                    self.assertEqual(gs,updated)
+                updated = gs
+                if c is actor:
+                    self.assertEqual(c.receive(),{'type':'make_move','success':True,'gid':gid,'revision':rev})
+        if terminal is not None:
+            return self.receive_final(clients,state,*terminal,moves,actor=actor,
+                                      reply={'type':'make_move','success':True,'gid':gid,'revision':rev})
+        return updated
+
+    def resign_game(self, clients, pids, state, actor=None, moves=()):
+        actor = actor if actor is not None else clients[pids.index(state['white'])]
+        pid = pids[clients.index(actor)]
+        outcome = 'black_win' if pid == state['white'] else 'white_win'
+        actor.send({'type':'resign','gid':state['gid']})
+        return self.receive_final(clients,state,outcome,'resignation',list(moves),actor,'resign')
+
+    def draw_update(self, clients, state, actor, kind, offer, **fields):
+        actor.send({'type':kind,'gid':state['gid'],**fields})
+        updated = None
+        for c in clients:
+            gs = self.validate_game_state(c.receive(),state['gid'],state['rid'])
+            self.assertEqual(gs['draw_offer'],offer)
+            self.assertIsNone(gs['result'])
+            self.assertEqual(gs['revision'],state['revision'])
+            self.assertEqual(gs['fen'],state['fen'])
+            if updated is not None:
+                self.assertEqual(gs,updated)
+            updated = gs
+            if c is actor:
+                self.assertEqual(c.receive(),{'type':kind,'success':True,'gid':state['gid']})
+        return updated
+
+    def test_54_automatic_start_and_consecutive_games(self):
+        clients,pids,names,rid = self.game_room()
+        gids = set()
+        for _ in range(2):
+            state = self.start_game(clients,pids,rid)
+            self.assertNotIn(state['gid'],gids)
+            gids.add(state['gid'])
+            self.game_query(clients[0],state)
+            self.history_query(clients[1],state,[])
+            _,room,_ = self.resign_game(clients,pids,state)
+            self.assert_seats(room,dict.fromkeys(pids,False))
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_55_legal_moves_and_history(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        moves = []
+        for uci in ('e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','e1g1'):
+            moves.append(uci)
+            state = self.play_move(clients,pids,state,uci)
+            self.assertEqual(state['revision'],len(moves))
+            for c in clients:
+                self.game_query(c,state)
+                self.history_query(c,state,moves)
+        self.assertEqual(state['fen'].split()[0], 'r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1')
+        self.resign_game(clients,pids,state,moves=moves)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_56_illegal_move_wrong_turn_stale_revision(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        white = clients[pids.index(state['white'])]
+        black = clients[pids.index(state['black'])]
+        for c, rev, uci, error in ((black,0,'e7e5','not_your_turn'),
+                                  (white,1,'e2e4','stale_position'),
+                                  (white,0,'e2e5','illegal_move'),
+                                  (white,0,'garbage','illegal_move')):
+            self.assert_error(c.request({'type':'make_move','gid':state['gid'],'revision':rev,'uci':uci}),
+                              'make_move',error)
+        self.game_query(white,state)
+        self.history_query(black,state,[])
+        state = self.play_move(clients,pids,state,'e2e4')
+        self.assert_error(black.request({'type':'make_move','gid':state['gid'],'revision':0,'uci':'e7e5'}),
+                          'make_move','stale_position')
+        self.resign_game(clients,pids,state,moves=['e2e4'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_57_spectator_late_join_and_access_control(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        state = self.play_move(clients,pids,state,'e2e4')
+        spectator,outsider,anon = self.client(),self.client(),self.client()
+        spid = self.login(spectator,'LateSpectator')
+        opid = self.login(outsider,'Outsider')
+        other = self.create_room(outsider)
+        for kind in ('get_game_state','get_game_history','make_move','resign','offer_draw','respond_draw','claim_draw'):
+            req = {'type':kind,'gid':state['gid'],'pid':state['black'],'revision':state['revision'],'uci':'e7e5','accept':True}
+            self.assert_error(outsider.request(req),kind,'game_not_accessible')
+            self.assert_error(anon.request(req),kind,'not_logged_in')
+        self.join_room(spectator,rid,spid,'LateSpectator',clients)
+        clients.append(spectator); pids.append(spid); names.append('LateSpectator')
+        self.game_query(spectator,state)
+        self.history_query(spectator,state,['e2e4'])
+        for kind,error in (('make_move','not_your_turn'),('resign','resign_failed'),('offer_draw','offer_draw_failed'),
+                           ('respond_draw','respond_draw_failed'),('claim_draw','claim_draw_failed')):
+            self.assert_error(spectator.request({'type':kind,'gid':state['gid'],'pid':state['black'],
+                              'revision':state['revision'],'uci':'e7e5','accept':True}),kind,error)
+        state = self.play_move(clients,pids,state,'e7e5')
+        self.resign_game(clients,pids,state,moves=['e2e4','e7e5'])
+        self.assertEqual(self.get_room_state(outsider)['rid'],other)
+        self.cleanup_game_room(clients,pids,names,rid)
+        self.leave_room(outsider,other,opid,'Outsider')
+
+    def test_58_checkmate_settlement(self):
+        clients,pids,names,rid = self.game_room(n=3)
+        state = self.start_game(clients,pids,rid)
+        moves = ['f2f3','e7e5','g2g4','d8h4']
+        for uci in moves[:-1]:
+            state = self.play_move(clients,pids,state,uci)
+        final,room,event = self.play_move(clients,pids,state,moves[-1],('black_win','checkmate'),moves)
+        self.assertEqual(final['revision'],4)
+        self.assertTrue(final['white_turn'])
+        self.assert_seats(room,dict.fromkeys(pids[:2],False))
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_59_draw_offer_decline_move_cancel_accept(self):
+        clients,pids,names,rid = self.game_room(n=3)
+        state = self.start_game(clients,pids,rid)
+        a,b,c = clients
+        state = self.draw_update(clients,state,a,'offer_draw',pids[0])
+        self.assert_error(a.request({'type':'respond_draw','gid':state['gid'],'accept':True}),
+                          'respond_draw','respond_draw_failed')
+        self.assert_error(b.request({'type':'offer_draw','gid':state['gid']}),'offer_draw','offer_draw_failed')
+        self.assert_error(c.request({'type':'respond_draw','gid':state['gid'],'accept':True}),
+                          'respond_draw','respond_draw_failed')
+        state = self.draw_update(clients,state,b,'respond_draw',None,accept=False)
+        white = clients[pids.index(state['white'])]; black = clients[pids.index(state['black'])]
+        state = self.draw_update(clients,state,black,'offer_draw',state['black'])
+        state = self.play_move(clients,pids,state,'e2e4')
+        self.assertIsNone(state['draw_offer'])
+        state = self.draw_update(clients,state,white,'offer_draw',state['white'])
+        black.send({'type':'respond_draw','gid':state['gid'],'accept':True})
+        self.receive_final(clients,state,'draw','draw_agreement',['e2e4'],black,'respond_draw')
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_60_threefold_claim_current_position(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        white = clients[pids.index(state['white'])]
+        self.assert_error(white.request({'type':'claim_draw','gid':state['gid'],'revision':0}),
+                          'claim_draw','claim_draw_failed')
+        moves = ['g1f3','g8f6','f3g1','f6g8'] * 2
+        for uci in moves:
+            state = self.play_move(clients,pids,state,uci)
+        white.send({'type':'claim_draw','gid':state['gid'],'revision':state['revision']})
+        final,_,_ = self.receive_final(clients,state,'draw','threefold_repetition',moves,white,'claim_draw')
+        self.assertEqual(final['fen'],state['fen'])
+        self.assertEqual(final['revision'],state['revision'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_61_threefold_claim_intended_move(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        moves = (['g1f3','g8f6','f3g1','f6g8'] * 2)[:-1]
+        for uci in moves:
+            state = self.play_move(clients,pids,state,uci)
+        black = self.actor_for_turn(clients,pids,state)
+        for rev,uci in ((state['revision']-1,'f6g8'),(state['revision'],'f6f8')):
+            self.assert_error(black.request({'type':'claim_draw','gid':state['gid'],'revision':rev,'uci':uci}),
+                              'claim_draw','claim_draw_failed')
+        black.send({'type':'claim_draw','gid':state['gid'],'revision':state['revision'],'uci':'f6g8'})
+        final,_,_ = self.receive_final(clients,state,'draw','threefold_repetition',moves,black,'claim_draw')
+        self.assertEqual(final['fen'],state['fen'])
+        self.assertEqual(final['revision'],state['revision'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_62_guest_rated_game_does_not_start(self):
+        clients,pids,names,rid = self.game_room(rated=True)
+        a,b = clients
+        self.owner_mutation(a,rid,'set_ready',(b,),ready=True)
+        state = self.owner_mutation(b,rid,'set_ready',(a,),ready=True)
+        self.assert_seats(state,dict.fromkeys(pids,True))
+        self.assertEqual(self.get_room_state(a),state)
+        self.owner_mutation(a,rid,'change_game_settings',(b,),minutes=10,rated=False)
+        state = self.start_game(clients,pids,rid)
+        self.resign_game(clients,pids,state)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_63_arena_winner_stays_and_streak(self):
+        clients,pids,names,rid = self.game_room(n=4,mode='arena')
+        a,b,c,d = clients
+        pa,pb,pc,pd = pids
+        state = self.start_game(clients,pids,rid)
+        _,room,_ = self.resign_game(clients,pids,state,actor=b)
+        self.assert_seats(room,{pa:False,pc:False},[pd])
+        self.assertEqual(room['arena']['champion'],pa)
+        self.assertEqual(room['arena']['win_streak'],1)
+        state = self.start_game(clients,pids,rid,seats=(a,c))
+        _,room,_ = self.resign_game(clients,pids,state,actor=c)
+        self.assert_seats(room,{pa:False,pd:False})
+        self.assertEqual(room['arena']['champion'],pa)
+        self.assertEqual(room['arena']['win_streak'],2)
+        self.assertEqual(room['arena']['highest_win_streak'],2)
+        self.assertEqual(room['arena']['total_defenses'],1)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_64_rotation_queue_settlement(self):
+        clients,pids,names,rid = self.game_room(n=4,mode='rotation')
+        state = self.start_game(clients,pids,rid)
+        _,room,_ = self.resign_game(clients,pids,state)
+        self.assertEqual(set(room['waiting_queue']),set(pids[:2]))
+        self.assert_seats(room,dict.fromkeys(pids[2:],False),room['waiting_queue'])
+        old_queue = room['waiting_queue'][:]
+        state = self.start_game(clients,pids,rid,seats=tuple(clients[2:]))
+        _,room,_ = self.resign_game(clients,pids,state)
+        self.assert_seats(room,dict.fromkeys(old_queue,False),room['waiting_queue'])
+        self.assertEqual(set(room['waiting_queue']),set(pids[2:]))
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1','optional real 60-second clock test')
+    def test_65_idle_clock_timeout(self):
+        clients,pids,names,rid = self.game_room(minutes=1)
+        state = self.start_game(clients,pids,rid,minutes=1)
+        for c in clients:
+            c.sock.settimeout(75)
+        try:
+            final,room,_ = self.receive_final(clients,state,'black_win','timeout',[])
+            self.assertEqual(final['white_time'],0)
+            self.assertEqual(final['black_time'],60000)
+            self.assert_seats(room,dict.fromkeys(pids,False))
+        finally:
+            for c in clients:
+                c.sock.settimeout(TIMEOUT)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1','optional real 60-second disconnect test')
+    def test_66_disconnect_forfeit_before_clock_timeout(self):
+        clients,pids,names,rid = self.game_room(minutes=3)
+        state = self.start_game(clients,pids,rid,minutes=3)
+        white = clients[pids.index(state['white'])]; black = clients[pids.index(state['black'])]
+        white.close()
+        black.sock.settimeout(75)
+        try:
+            final,room,_ = self.receive_final([black],state,'black_win','disconnect',[])
+            self.assertGreater(final['white_time'],0)
+            self.assertEqual(final['black_time'],180000)
+        finally:
+            black.sock.settimeout(TIMEOUT)
+        # Offline room membership cleanup is deliberately deferred in this stage.
+        i = clients.index(black)
+        self.leave_room(black,rid,pids[i],names[i])
+
+    def test_67_active_game_room_mutation_restrictions(self):
+        clients,pids,names,rid = self.game_room(n=3,mode='manual')
+        state = self.start_game(clients,pids,rid)
+        a,b,c = clients
+        for req,error in (({'type':'set_ready','ready':False},'set_ready_failed'),
+                          ({'type':'leave_seat'},'leave_seat_failed'),
+                          ({'type':'leave_room'},'leave_room_failed'),
+                          ({'type':'change_game_settings','minutes':5,'rated':False},'change_game_settings_failed'),
+                          ({'type':'assign_players','p1':pids[0],'p2':pids[2]},'assign_players_failed'),
+                          ({'type':'logout'},'player_busy')):
+            self.assert_error(a.request(req),req['type'],error)
+        self.game_query(a,state)
+        self.resign_game(clients,pids,state)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_68_game_request_validation(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        a = clients[0]
+        kinds = ('get_game_state','get_game_history','make_move','resign','offer_draw','respond_draw','claim_draw')
+        for kind in kinds:
+            for bad in (-1,1.0,'1',True,None,2**64):
+                with self.subTest(kind=kind,gid=bad):
+                    self.assert_error(a.request({'type':kind,'gid':bad,'revision':0,'uci':'e2e4','accept':True}),kind,'invalid_gid')
+            self.assert_error(a.request({'type':kind,'revision':0,'uci':'e2e4','accept':True}),'error','invalid_request')
+        for kind in ('make_move','claim_draw'):
+            for bad in (-1,0.0,'0',True,None,2**64):
+                self.assert_error(a.request({'type':kind,'gid':state['gid'],'revision':bad,'uci':'e2e4'}),kind,'invalid_revision')
+        for req in ({'type':'make_move','revision':0,'uci':42},
+                    {'type':'make_move','revision':0},
+                    {'type':'claim_draw','revision':0,'uci':[]},
+                    {'type':'respond_draw','accept':'true'}):
+            self.assert_error(a.request({**req,'gid':state['gid']}),'error','invalid_request')
+        self.game_query(a,state)
+        self.history_query(a,state,[])
+        self.resign_game(clients,pids,state)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_69_rotation_skips_offline_queue_member(self):
+        clients,pids,names,rid = self.game_room(n=4,mode='rotation')
+        state = self.start_game(clients,pids,rid)
+        clients[2].close()
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            room = self.get_room_state(clients[0])
+            if not next(m['online'] for m in room['members'] if m['pid']==pids[2]):
+                break
+            self.assertLess(time.monotonic(),deadline,'Disconnect not reflected in room state')
+            time.sleep(.05)
+        live = [clients[i] for i in (0,1,3)]
+        live_pids = [pids[i] for i in (0,1,3)]
+        _,room,_ = self.resign_game(live,live_pids,state)
+        seated = {p['pid'] for p in room['players']}
+        self.assertIn(pids[3],seated)
+        self.assertNotIn(pids[2],seated | set(room['waiting_queue']))
+        self.assertEqual(len(seated),2)
+        self.assertEqual(seated | set(room['waiting_queue']),set(live_pids))
+        self.cleanup_game_room(live,live_pids,[names[i] for i in (0,1,3)],rid)
+
+    def test_70_fivefold_repetition_auto_draw(self):
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        moves = ['g1f3','g8f6','f3g1','f6g8'] * 4
+        for uci in moves[:-1]:
+            state = self.play_move(clients,pids,state,uci)
+        final,room,_ = self.play_move(clients,pids,state,moves[-1],('draw','fivefold_repetition'),moves)
+        self.assertEqual(final['revision'],16)
+        self.assert_seats(room,dict.fromkeys(pids,False))
+        self.cleanup_game_room(clients,pids,names,rid)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

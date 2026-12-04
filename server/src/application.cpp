@@ -1,4 +1,5 @@
 #include "application.hpp"
+#include <iostream>
 
 application::application(std::uint16_t port) : tcp_serv(port) {}
 
@@ -46,8 +47,27 @@ void application::handle_tick() {
     auto expired = sessions.get_expired_sessions();
 
     for (const auto &s : expired) {
-        // cross-manager cleanup
+        if (!s.disconnected_at) continue;
+
+        auto deadline = *s.disconnected_at + session_manager::reconnect_timeout;
+
+        auto gid = games.disconnect_forfeit(s.pid, deadline);
+
+        if (gid.has_value()) settle_game(*gid);
+        
+    }
+
+    auto expired_games = games.check_timeout();
+
+    for (gameid gid : expired_games) settle_game(gid);
+    
+    for (const auto &s : expired) {
         rooms.clear_join_requests(s.pid);
+
+        // TODO: Complete room lifecycle cleanup
+        if (rooms.find_room_by_pid(s.pid) != nullptr) continue;
+
+        if (games.find_game_by_pid(s.pid)) continue;
 
         sessions.remove_session(s.pid);
     }
@@ -143,7 +163,22 @@ json application::handle_authenticated(
     else if (type == "reject_join_request") return handle_reject_join_request(s, request);
     else if (type == "cancel_join_request") return handle_cancel_join_request(s, request);
     else if (type == "get_pending_requests") return handle_get_pending_requests(s);
-
+    else if (type == "transfer_owner") return handle_transfer_owner(s, request);
+    else if (type == "change_game_settings") return handle_change_game_settings(s, request);
+    else if (type == "assign_players") return handle_assign_players(s, request);
+    else if (type == "take_seat") return handle_take_seat(s);
+    else if (type == "leave_seat") return handle_leave_seat(s);
+    else if (type == "join_queue") return handle_join_queue(s);
+    else if (type == "leave_queue") return handle_leave_queue(s);
+    else if (type == "set_ready") return handle_set_ready(s, request);
+    else if (type == "get_game_state") return handle_get_game_state(s, request);
+    else if (type == "get_game_history") return handle_get_game_history(s, request);
+    else if (type == "make_move") return handle_make_move(s, request);
+    else if (type == "resign") return handle_resign(s, request);
+    else if (type == "offer_draw") return handle_offer_draw(s, request);
+    else if (type == "respond_draw") return handle_respond_draw(s, request);
+    else if (type == "claim_draw") return handle_claim_draw(s, request);
+    
     return {
         {"type", "error"},
         {"success", false},
@@ -301,6 +336,8 @@ json application::handle_leave_room(const session &s) {
         {"pid", s.pid},
         {"username", s.username}
     });
+
+    rooms.fill_seats(*rid);
 
     broadcast_room_state(*rid);
 
@@ -701,4 +738,967 @@ json application::handle_get_pending_requests(const session &s) {
         {"rid", rid},
         {"requests", result}
     };
+}
+
+json application::handle_transfer_owner(const session &s, const json &request) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "transfer_owner"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.is_owner(s.pid, rid)) {
+        return {
+            {"type", "transfer_owner"},
+            {"success", false},
+            {"error", "not_room_owner"}
+        };
+    }
+
+    const auto &pid_json = request.at("pid");
+
+    if (!pid_json.is_number_unsigned()) {
+        return {
+            {"type", "transfer_owner"},
+            {"success", false},
+            {"error", "invalid_pid"}
+        };
+    }
+
+    playerid pid = pid_json.get<playerid>();
+
+    if (!rooms.transfer_owner(rid, pid)) {
+        return {
+            {"type", "transfer_owner"},
+            {"success", false},
+            {"error", "transfer_owner_failed"}
+        };
+    }
+
+    broadcast_room(rid, {
+        {"type", "owner_changed"},
+        {"rid", rid},
+        {"old_owner", s.pid},
+        {"new_owner", pid}
+    });
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "transfer_owner"},
+        {"success", true},
+        {"rid", rid},
+        {"owner", pid}
+    };
+}
+
+json application::handle_change_game_settings(const session &s, const json &request) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "change_game_settings"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.is_owner(s.pid, rid)) {
+        return {
+            {"type", "change_game_settings"},
+            {"success", false},
+            {"error", "not_room_owner"}
+        };
+    }
+
+    const auto &minutes_json = request.at("minutes");
+
+    if (!minutes_json.is_number_integer() ||
+        (minutes_json != 1 &&
+         minutes_json != 3 &&
+         minutes_json != 5 &&
+         minutes_json != 10)) {
+        return {
+            {"type", "change_game_settings"},
+            {"success", false},
+            {"error", "invalid_minutes"}
+        };
+    }
+
+    game_settings settings{
+        minutes_json.get<int>(),
+        request.at("rated").get<bool>()
+    };
+
+    if (!rooms.change_game_settings(rid, settings)) {
+        return {
+            {"type", "change_game_settings"},
+            {"success", false},
+            {"error", "change_game_settings_failed"}
+        };
+    }
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "change_game_settings"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_assign_players(const session &s, const json &request) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "assign_players"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.is_owner(s.pid, rid)) {
+        return {
+            {"type", "assign_players"},
+            {"success", false},
+            {"error", "not_room_owner"}
+        };
+    }
+
+    const auto &p1_json = request.at("p1");
+    const auto &p2_json = request.at("p2");
+
+    if (!p1_json.is_number_unsigned() ||
+        !p2_json.is_number_unsigned()) {
+        return {
+            {"type", "assign_players"},
+            {"success", false},
+            {"error", "invalid_pid"}
+        };
+    }
+
+    playerid p1 = p1_json.get<playerid>();
+    playerid p2 = p2_json.get<playerid>();
+
+    if (!rooms.assign_players(rid, p1, p2)) {
+        return {
+            {"type", "assign_players"},
+            {"success", false},
+            {"error", "assign_players_failed"}
+        };
+    }
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "assign_players"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_take_seat(const session &s) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "take_seat"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.take_seat(s.pid)) {
+        return {
+            {"type", "take_seat"},
+            {"success", false},
+            {"error", "take_seat_failed"}
+        };
+    }
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "take_seat"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_leave_seat(const session &s) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "leave_seat"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.leave_seat(s.pid)) {
+        return {
+            {"type", "leave_seat"},
+            {"success", false},
+            {"error", "leave_seat_failed"}
+        };
+    }
+
+    rooms.fill_seats(rid);
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "leave_seat"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_join_queue(const session &s) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "join_queue"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.join_queue(s.pid)) {
+        return {
+            {"type", "join_queue"},
+            {"success", false},
+            {"error", "join_queue_failed"}
+        };
+    }
+
+    rooms.fill_seats(rid);
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "join_queue"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_leave_queue(const session &s) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "leave_queue"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.leave_queue(s.pid)) {
+        return {
+            {"type", "leave_queue"},
+            {"success", false},
+            {"error", "leave_queue_failed"}
+        };
+    }
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "leave_queue"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_set_ready(const session &s, const json &request) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "set_ready"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    bool ready = request.at("ready").get<bool>();
+
+    if (!rooms.set_ready(s.pid, ready)) {
+        return {
+            {"type", "set_ready"},
+            {"success", false},
+            {"error", "set_ready_failed"}
+        };
+    }
+
+    broadcast_room_state(rid);
+
+    if (ready) try_start_room_game(rid);
+
+    return {
+        {"type", "set_ready"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+void application::try_start_room_game(roomid rid) {
+    auto info = rooms.get_start_info(rid);
+
+    if (!info.has_value()) return;
+
+    auto s1 = sessions.get_session_by_pid(info->p1);
+    auto s2 = sessions.get_session_by_pid(info->p2);
+
+    if (!s1 || !s2) return;
+    if (!s1->cid || !s2->cid) return;
+
+    if (info->settings.rated) {
+        if (!s1->uid || !s2->uid) return;
+        if (*s1->uid == *s2->uid) return;
+
+        if (!ratings.get_profile(*s1->uid) ||
+            !ratings.get_profile(*s2->uid)) return;
+    }
+
+    auto gid = games.create_game(
+        rid,
+        info->p1,
+        info->p2,
+        info->settings
+    );
+
+    if (!gid.has_value()) return;
+
+    if (!rooms.bind_game(rid, *gid)) {
+        games.abort_game(*gid);
+        games.remove_game(*gid);
+        return;
+    }
+
+    broadcast_room(rid, {
+        {"type", "game_started"},
+        {"rid", rid},
+        {"gid", *gid}
+    });
+
+    broadcast_room_state(rid);
+
+    broadcast_game_state(*gid);
+}
+
+std::string application::game_outcome_to_string(game_outcome outcome) {
+    switch (outcome) {
+        case game_outcome::WHITE_WIN: return "white_win";
+        case game_outcome::BLACK_WIN: return "black_win";
+        case game_outcome::DRAW:      return "draw";
+        case game_outcome::ABORTED:   return "aborted";
+    }
+
+    return "unknown";
+}
+
+std::string application::game_end_reason_to_string(game_end_reason reason) {
+    switch (reason) {
+        case game_end_reason::CHECKMATE:                return "checkmate";
+
+        case game_end_reason::STALEMATE: return "stalemate";
+
+        case game_end_reason::INSUFFICIENT_MATERIAL:  return "insufficient_material";
+
+        case game_end_reason::THREEFOLD_REPETITION:   return "threefold_repetition";
+
+        case game_end_reason::FIVEFOLD_REPETITION:    return "fivefold_repetition";
+
+        case game_end_reason::FIFTY_MOVE_RULE:        return "fifty_move_rule";
+
+        case game_end_reason::SEVENTY_FIVE_MOVE_RULE: return "seventy_five_move_rule";
+
+        case game_end_reason::RESIGNATION:            return "resignation";
+
+        case game_end_reason::TIMEOUT:                return "timeout";
+
+        case game_end_reason::DRAW_AGREEMENT:         return "draw_agreement";
+
+        case game_end_reason::DISCONNECT:             return "disconnect";
+
+        case game_end_reason::ABORTED:                return "aborted";
+    }
+
+    return "unknown";
+}
+
+json application::serialize_game_state(const game_snapshot &snapshot) const {
+    json training = nullptr;
+    json result = nullptr;
+
+    if (snapshot.training.has_value()) {
+        const auto &t = *snapshot.training;
+
+        training = {
+            {"mode", t.mode == training_mode::CHALLENGE
+                ? "challenge" : "assisted"},
+            {"difficulty", t.difficulty}
+        };
+    }
+
+    if (snapshot.result.has_value()) {
+        const auto &r = *snapshot.result;
+
+        result = {
+            {"outcome", game_outcome_to_string(r.outcome)},
+            {"reason", game_end_reason_to_string(r.reason)}
+        };
+    }
+
+    return {
+        {"type", "game_state"},
+
+        {"gid", snapshot.gid},
+
+        {"rid", snapshot.rid ? json(*snapshot.rid) : json(nullptr)},
+
+        {"settings", {
+            {"minutes", snapshot.settings.minutes},
+            {"rated", snapshot.settings.rated}
+        }},
+
+        {"white", snapshot.white ? json(*snapshot.white) : json(nullptr)},
+
+        {"black", snapshot.black ? json(*snapshot.black) : json(nullptr)},
+
+        {"fen", snapshot.fen},
+        {"white_turn", snapshot.white_turn},
+
+        {"white_time", snapshot.white_time.count()},
+        {"black_time", snapshot.black_time.count()},
+
+        {"revision", snapshot.revision},
+
+        {"training", training},
+
+        {"draw_offer", snapshot.draw_offer ? json(*snapshot.draw_offer) : json(nullptr)},
+
+        {"result", result}
+    };
+}
+
+void application::broadcast_game(const game_snapshot &snapshot, const json &message) {
+    if (snapshot.rid.has_value()) {
+        broadcast_room(*snapshot.rid, message);
+        return;
+    }
+
+    if (snapshot.white.has_value()) send_to_player(*snapshot.white, message);
+
+    if (snapshot.black.has_value()) send_to_player(*snapshot.black, message);
+    
+}
+
+void application::broadcast_game_state(gameid gid) {
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot.has_value()) return;
+
+    json message = serialize_game_state(*snapshot);
+
+    broadcast_game(*snapshot, message);
+}
+
+bool application::can_access_game(playerid pid, const game_snapshot &snapshot) {
+    if (snapshot.rid.has_value()) {
+        const room *r = rooms.find_room_by_pid(pid);
+
+        return r != nullptr && r->rid == *snapshot.rid;
+    }
+
+    return snapshot.white == pid || snapshot.black == pid;
+}
+
+json application::handle_get_game_state(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "get_game_state"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "get_game_state"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    json response = serialize_game_state(*snapshot);
+
+    response["type"] = "get_game_state";
+    response["success"] = true;
+
+    return response;
+}
+
+json application::handle_get_game_history(
+    const session &s,
+    const json &request
+) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "get_game_history"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "get_game_history"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    auto history = games.get_game_history(gid);
+
+    if (!history.has_value()) {
+        return {
+            {"type", "get_game_history"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    json moves = json::array();
+
+    for (const auto &record : *history) {
+        moves.push_back({
+            {"uci", chess::uci::moveToUci(record.move)},
+            {"white_time", record.white_time.count()},
+            {"black_time", record.black_time.count()}
+        });
+    }
+
+    return {
+        {"type", "get_game_history"},
+        {"success", true},
+        {"gid", gid},
+        {"revision", snapshot->revision},
+        {"ply", history->size()},
+        {"history", moves}
+    };
+}
+
+std::string application::move_result_to_string(move_result result) {
+    switch (result) {
+        case move_result::SUCCESS:         return "success";
+
+        case move_result::GAME_NOT_FOUND:  return "game_not_found";
+
+        case move_result::STALE_POSITION:  return "stale_position";
+
+        case move_result::NOT_YOUR_TURN:   return "not_your_turn";
+
+        case move_result::ILLEGAL_MOVE:    return "illegal_move";
+
+        case move_result::TIMEOUT:         return "timeout";
+
+        case move_result::GAME_FINISHED:   return "game_finished";
+    }
+
+    return "unknown";
+}
+
+json application::handle_make_move(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+    const auto &revision_json = request.at("revision");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "make_move"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    if (!revision_json.is_number_unsigned()) {
+        return {
+            {"type", "make_move"},
+            {"success", false},
+            {"error", "invalid_revision"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+    uint64_t revision = revision_json.get<uint64_t>();
+    std::string uci = request.at("uci").get<std::string>();
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "make_move"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    move_result result = games.make_move(
+        gid,
+        s.pid,
+        revision,
+        uci
+    );
+
+    if (result != move_result::SUCCESS) {
+
+        if (result == move_result::TIMEOUT) settle_game(gid);
+        
+
+        return {
+            {"type", "make_move"},
+            {"success", false},
+            {"error", move_result_to_string(result)}
+        };
+    }
+
+    snapshot = games.get_game_snapshot(gid);
+
+    broadcast_game(*snapshot, {
+        {"type", "move_made"},
+        {"gid", gid},
+        {"pid", s.pid},
+        {"uci", uci},
+        {"revision", snapshot->revision},
+        {"white_time", snapshot->white_time.count()},
+        {"black_time", snapshot->black_time.count()}
+    });
+
+    if (snapshot->result.has_value()) settle_game(gid);
+    else broadcast_game_state(gid);
+
+    return {
+        {"type", "make_move"},
+        {"success", true},
+        {"gid", gid},
+        {"revision", snapshot->revision}
+    };
+}
+
+json application::handle_resign(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "resign"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "resign"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    if (!games.resign(gid, s.pid)) {
+        return {
+            {"type", "resign"},
+            {"success", false},
+            {"error", "resign_failed"}
+        };
+    }
+
+    settle_game(gid);
+
+    return {
+        {"type", "resign"},
+        {"success", true},
+        {"gid", gid}
+    };
+}
+
+json application::handle_offer_draw(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "offer_draw"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "offer_draw"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    if (!games.offer_draw(gid, s.pid)) {
+        return {
+            {"type", "offer_draw"},
+            {"success", false},
+            {"error", "offer_draw_failed"}
+        };
+    }
+
+    broadcast_game_state(gid);
+
+    return {
+        {"type", "offer_draw"},
+        {"success", true},
+        {"gid", gid}
+    };
+}
+
+json application::handle_respond_draw(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "respond_draw"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+    bool accept = request.at("accept").get<bool>();
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "respond_draw"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    if (!games.respond_draw(gid, s.pid, accept)) {
+        return {
+            {"type", "respond_draw"},
+            {"success", false},
+            {"error", "respond_draw_failed"}
+        };
+    }
+
+    snapshot = games.get_game_snapshot(gid);
+
+    if (snapshot->result.has_value()) settle_game(gid);
+    else broadcast_game_state(gid);
+
+    return {
+        {"type", "respond_draw"},
+        {"success", true},
+        {"gid", gid}
+    };
+}
+
+json application::handle_claim_draw(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+    const auto &revision_json = request.at("revision");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "claim_draw"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    if (!revision_json.is_number_unsigned()) {
+        return {
+            {"type", "claim_draw"},
+            {"success", false},
+            {"error", "invalid_revision"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+    uint64_t revision = revision_json.get<uint64_t>();
+
+    std::optional<std::string> uci = std::nullopt;
+
+    if (request.contains("uci") &&
+        !request.at("uci").is_null()) {
+        uci = request.at("uci").get<std::string>();
+    }
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !can_access_game(s.pid, *snapshot)) {
+        return {
+            {"type", "claim_draw"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    if (!games.claim_draw(gid, s.pid, revision, uci)) {
+        return {
+            {"type", "claim_draw"},
+            {"success", false},
+            {"error", "claim_draw_failed"}
+        };
+    }
+
+    settle_game(gid);
+
+    return {
+        {"type", "claim_draw"},
+        {"success", true},
+        {"gid", gid}
+    };
+}
+
+void application::settle_game(gameid gid) {
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !snapshot->result.has_value()) return;
+
+    const auto &result = *snapshot->result;
+
+    std::optional<playerid> winner = std::nullopt;
+
+    if (result.outcome == game_outcome::WHITE_WIN) winner = snapshot->white;
+    else if (result.outcome == game_outcome::BLACK_WIN) winner = snapshot->black;
+
+    bool aborted = result.outcome == game_outcome::ABORTED;
+
+    auto history = games.get_game_history(gid);
+
+    if (!history) return;
+
+    if (snapshot->rid.has_value()) {
+        if (!rooms.finish_game(*snapshot->rid, gid, winner, aborted)) {
+            std::cerr << "Room settlement failed: " << gid << '\n';
+            return;
+        }
+    }
+
+    std::optional<rating_result> rating = std::nullopt;
+
+    if (snapshot->settings.rated && !aborted && !snapshot->training && snapshot->white && snapshot->black) {
+
+        auto white = sessions.get_session_by_pid(*snapshot->white);
+
+        auto black = sessions.get_session_by_pid(*snapshot->black);
+
+        if (white && black && white->uid && black->uid) {
+            rating = ratings.settle_rating(
+                *white->uid,
+                *black->uid,
+                snapshot->settings.minutes,
+                result.outcome
+            );
+        }
+    }
+
+    json message = serialize_game_state(*snapshot);
+
+    message["type"] = "game_finished";
+    message["rating"] = nullptr;
+
+    if (rating.has_value()) {
+        message["rating"] = {
+            {"white", {
+                {"old_rating", rating->white.old_rating},
+                {"new_rating", rating->white.new_rating}
+            }},
+            {"black", {
+                {"old_rating", rating->black.old_rating},
+                {"new_rating", rating->black.new_rating}
+            }}
+        };
+    }
+
+    json moves = json::array();
+
+    for (const auto &record : *history) {
+        moves.push_back({
+            {"uci", chess::uci::moveToUci(record.move)},
+            {"white_time", record.white_time.count()},
+            {"black_time", record.black_time.count()}
+        });
+    }
+
+    message["history"] = std::move(moves);
+    message["ply"] = history->size();
+
+    // TODO: submit completed game record to DB Worker
+
+    broadcast_game(*snapshot, serialize_game_state(*snapshot));
+
+    broadcast_game(*snapshot, message);
+
+    games.remove_game(gid);
+
+    if (snapshot->rid.has_value()) {
+        roomid rid = *snapshot->rid;
+
+        auto room_state = rooms.get_room_snapshot(rid);
+
+        if (room_state) {
+            for (playerid pid : room_state->waiting_queue) {
+                auto s = sessions.get_session_by_pid(pid);
+
+                if (!s || !s->cid.has_value()) rooms.leave_queue(pid);
+            }
+        }
+
+        rooms.fill_seats(rid);
+        broadcast_room_state(rid);
+    }
 }

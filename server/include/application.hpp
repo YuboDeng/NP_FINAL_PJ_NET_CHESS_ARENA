@@ -15,6 +15,7 @@ class application : public tcp_serv {
     matchmaking_manager matchmaking;
     rating_manager ratings;
 
+    // authenciation 
     json handle_guest_login(connid id, const json &request);
     json handle_logout(const session &s);
     json handle_authenticated(
@@ -29,26 +30,61 @@ class application : public tcp_serv {
     json handle_join_room(const session &s, const json &request);
     json handle_leave_room(const session &s);
     json handle_get_room_state(const session &s);
+
+    // private room handler
     json handle_request_join_room(const session &s, const json &request);
     json handle_approve_join_request(const session &s, const json &request);
     json handle_reject_join_request(const session &s, const json &request);
     json handle_cancel_join_request(const session &s, const json &request);
     json handle_get_pending_requests(const session &s);
 
-    // player state validation
+    // owner related handler
+    json handle_transfer_owner(const session &s, const json &request);
+    json handle_change_game_settings(const session &s, const json &request);
+    json handle_assign_players(const session &s, const json &request);
+
+    // room queue 
+    json handle_take_seat(const session &s);
+    json handle_leave_seat(const session &s);
+    json handle_join_queue(const session &s);
+    json handle_leave_queue(const session &s);
+    json handle_set_ready(const session &s, const json &request);
+
+    // game handler
+    json handle_get_game_state(const session &s, const json &request);
+    json handle_get_game_history(const session &s, const json &request);
+    json handle_make_move(const session &s, const json &request);
+    json handle_resign(const session &s, const json &request);
+    json handle_offer_draw(const session &s, const json &request);
+    json handle_respond_draw(const session &s, const json &request);
+    json handle_claim_draw(const session &s, const json &request);
+
+    // cross manager handler 
+    void try_start_room_game(roomid rid);
+    void settle_game(gameid gid);
+
+    // validation
     bool is_in_lobby(playerid pid);
+    bool can_access_game(playerid pid, const game_snapshot &snapshot);
 
     // handle msg by cid -> send by pid
     bool send_to_player(playerid pid, const json &message);
+
     void broadcast_room(roomid rid, const json &message);
-
-    // helper functions
-    static std::string room_mode_to_string(room_mode mode);
-
-    // cross manager serilaization (room and session)
-    json serialize_room_state(const room_snapshot &snapshot) const;
+    void broadcast_game(const game_snapshot &snapshot, const json &message);
 
     void broadcast_room_state(roomid rid);
+    void broadcast_game_state(gameid gid);
+
+    // helper functions
+    // serialization
+    static std::string room_mode_to_string(room_mode mode);
+    static std::string game_outcome_to_string(game_outcome outcome);
+    static std::string game_end_reason_to_string(game_end_reason reason);
+    static std::string move_result_to_string(move_result result);
+
+    json serialize_room_state(const room_snapshot &snapshot) const;
+    json serialize_game_state(const game_snapshot &snapshot) const;
     
 protected:
     void handle_msg(connid id, const std::string &msg) override;
