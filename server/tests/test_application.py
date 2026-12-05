@@ -486,27 +486,18 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn(rid, self.room_list(a))
 
     def test_29_disconnected_member_state(self):
-        # The current lifecycle retains disconnected room members.
         a, b = self.client(), self.client()
         pa, pb = self.login(a, "Alice"), self.login(b, "Bob")
         rid = self.create_room(a)
         self.join_room(b, rid, pb, "Bob", (a,))
         b.close()
-        deadline = time.monotonic() + TIMEOUT
-        while True:
-            state = self.get_room_state(a)
-            members = {m["pid"]: m for m in state["members"]}
-            self.assertIn(pb, members)
-            if not members[pb]["online"]:
-                break
-            self.assertLess(time.monotonic(), deadline, "Disconnect not reflected in snapshot")
-            time.sleep(0.05)
+        # Disconnect now actively broadcasts room_state, rather than requiring polling.
+        state = self.receive_room_state(a, rid)
+        members = {m["pid"]: m for m in state["members"]}
         self.assertEqual(members[pb], {"pid": pb, "username": "Bob", "online": False})
         self.assertEqual(members[pa], {"pid": pa, "username": "Alice", "online": True})
-        # The offline member cannot leave through the current public protocol.
-        # Restart the test server after this case; lifecycle cleanup is not implemented yet.
+        self.assertEqual(self.get_room_state(a), state)
         self.leave_room(a, rid, pa, "Alice")
-
 
     # Private Room Integration
     def pending_requests(self, owner, rid):
@@ -1213,7 +1204,7 @@ class ApplicationTests(unittest.TestCase):
     def actor_for_turn(self, clients, pids, state):
         return clients[pids.index(state['white'] if state['white_turn'] else state['black'])]
 
-    def receive_final(self, clients, state, outcome, reason, moves, actor=None, reply_type=None, reply=None):
+    def receive_final(self, clients, state, outcome, reason, moves, actor=None, reply_type=None, reply=None, expired_member=None):
         final_state = final_room = final_message = None
         for c in clients:
             gs = self.validate_game_state(c.receive(), state['gid'], state['rid'])
@@ -1241,6 +1232,20 @@ class ApplicationTests(unittest.TestCase):
             if c is actor:
                 self.assertEqual(c.receive(), reply if reply is not None else
                                  {'type':reply_type,'success':True,'gid':state['gid']})
+        if expired_member is not None:
+            pid, username = expired_member
+            expired_room = None
+            for c in clients:
+                self.assert_room_event(c, 'player_left', state['rid'], pid, username)
+                updated = self.receive_room_state(c, state['rid'])
+                self.assertNotIn(pid, {m['pid'] for m in updated['members']})
+                self.assertNotIn(pid, {p['pid'] for p in updated['players']})
+                self.assertNotIn(pid, updated['waiting_queue'])
+                self.assertIsNone(updated['current_game'])
+                if expired_room is not None:
+                    self.assertEqual(updated, expired_room)
+                expired_room = updated
+            final_room = expired_room
         for c in clients:
             for kind in ('get_game_state','get_game_history'):
                 self.assert_error(c.request({'type':kind,'gid':state['gid']}),kind,'game_not_accessible')
@@ -1497,18 +1502,27 @@ class ApplicationTests(unittest.TestCase):
     def test_66_disconnect_forfeit_before_clock_timeout(self):
         clients,pids,names,rid = self.game_room(minutes=3)
         state = self.start_game(clients,pids,rid,minutes=3)
-        white = clients[pids.index(state['white'])]; black = clients[pids.index(state['black'])]
+        wi = pids.index(state['white']); bi = pids.index(state['black'])
+        white, black = clients[wi], clients[bi]
         white.close()
+        offline = self.receive_room_state(black,rid)
+        self.assertEqual(offline['current_game'],state['gid'])
+        self.assertFalse(next(m['online'] for m in offline['members'] if m['pid']==pids[wi]))
+        self.assertEqual({p['pid'] for p in offline['players']},set(pids))
         black.sock.settimeout(75)
         try:
-            final,room,_ = self.receive_final([black],state,'black_win','disconnect',[])
+            final,room,_ = self.receive_final([black],state,'black_win','disconnect',[],
+                                             expired_member=(pids[wi],names[wi]))
             self.assertGreater(final['white_time'],0)
             self.assertEqual(final['black_time'],180000)
+            self.assertEqual(room['owner'],pids[bi])
+            self.assertEqual([m['pid'] for m in room['members']],[pids[bi]])
+            self.assert_seats(room,{pids[bi]:False})
+            self.assertEqual(self.get_room_state(black),room)
         finally:
             black.sock.settimeout(TIMEOUT)
-        # Offline room membership cleanup is deliberately deferred in this stage.
-        i = clients.index(black)
-        self.leave_room(black,rid,pids[i],names[i])
+        self.leave_room(black,rid,pids[bi],names[bi])
+        self.assertNotIn(rid,self.room_list(black))
 
     def test_67_active_game_room_mutation_restrictions(self):
         clients,pids,names,rid = self.game_room(n=3,mode='manual')
@@ -1552,15 +1566,14 @@ class ApplicationTests(unittest.TestCase):
         clients,pids,names,rid = self.game_room(n=4,mode='rotation')
         state = self.start_game(clients,pids,rid)
         clients[2].close()
-        deadline = time.monotonic() + TIMEOUT
-        while True:
-            room = self.get_room_state(clients[0])
-            if not next(m['online'] for m in room['members'] if m['pid']==pids[2]):
-                break
-            self.assertLess(time.monotonic(),deadline,'Disconnect not reflected in room state')
-            time.sleep(.05)
         live = [clients[i] for i in (0,1,3)]
         live_pids = [pids[i] for i in (0,1,3)]
+        room = self.receive_room_state(live[0],rid)
+        for c in live[1:]:
+            self.assertEqual(self.receive_room_state(c,rid),room)
+        self.assertFalse(next(m['online'] for m in room['members'] if m['pid']==pids[2]))
+        self.assertEqual(room['waiting_queue'],[pids[3]])
+        self.assertEqual(room['current_game'],state['gid'])
         _,room,_ = self.resign_game(live,live_pids,state)
         seated = {p['pid'] for p in room['players']}
         self.assertIn(pids[3],seated)
@@ -1580,6 +1593,88 @@ class ApplicationTests(unittest.TestCase):
         self.assert_seats(room,dict.fromkeys(pids,False))
         self.cleanup_game_room(clients,pids,names,rid)
 
+
+    # Session lifecycle: no heartbeat or resume token in this checkpoint.
+    def test_71_disconnect_resets_ready_preserves_seat(self):
+        clients,pids,names,rid = self.game_room(n=3)
+        a,b,c = clients
+        pa,pb,pc = pids
+        self.owner_mutation(a,rid,'set_ready',(b,c),ready=True)
+        a.close()
+        room = self.receive_room_state(b,rid)
+        self.assertEqual(self.receive_room_state(c,rid),room)
+        self.assertEqual(room['owner'],pa)
+        self.assertEqual({m['pid']:m['online'] for m in room['members']},
+                         {pa:False,pb:True,pc:True})
+        self.assert_seats(room,{pa:False,pb:False})
+        room = self.owner_mutation(b,rid,'set_ready',(c,),ready=True)
+        self.assert_seats(room,{pa:False,pb:True})
+        self.assertEqual(self.get_room_state(b),room)
+        self.assert_error(c.request({'type':'take_seat'}),'take_seat','take_seat_failed')
+        self.leave_room(c,rid,pc,names[2],(b,))
+        self.leave_room(b,rid,pb,names[1])
+
+    def test_72_disconnect_queue_removal_and_online_fifo(self):
+        for mode in ('arena','rotation'):
+            with self.subTest(mode=mode):
+                clients,pids,names,rid = self.game_room(n=5,mode=mode)
+                a,b,c,d,e = clients
+                pa,pb,pc,pd,pe = pids
+                c.close()
+                live = [a,b,d,e]
+                room = self.receive_room_state(a,rid)
+                for observer in live[1:]:
+                    self.assertEqual(self.receive_room_state(observer,rid),room)
+                self.assertFalse(next(m['online'] for m in room['members'] if m['pid']==pc))
+                self.assert_seats(room,{pa:False,pb:False},[pd,pe])
+                room = self.owner_mutation(b,rid,'leave_seat',(a,d,e))
+                self.assert_seats(room,{pa:False,pd:False},[pe])
+                self.assertEqual(self.get_room_state(e),room)
+                self.cleanup_game_room(live,[pa,pb,pd,pe],
+                                       [names[i] for i in (0,1,3,4)],rid)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1',
+                         'optional real 60-second room expiration test')
+    def test_73_expired_owner_seat_fill_and_empty_room_deletion(self):
+        clients,pids,names,rid = self.game_room(n=3,mode='rotation')
+        a,b,c = clients
+        pa,pb,pc = pids
+        # A separate solo room should disappear upon expiration of its only member.
+        solo = self.client()
+        self.login(solo,'Solo')
+        solo_rid = self.create_room(solo)
+        self.assertIn(solo_rid,self.room_list(b))
+        solo.close()
+        started = time.monotonic()
+        a.close()
+        offline = self.receive_room_state(b,rid)
+        self.assertEqual(self.receive_room_state(c,rid),offline)
+        self.assertEqual(offline['owner'],pa)
+        self.assert_seats(offline,{pa:False,pb:False},[pc])
+        for observer in (b,c):
+            observer.sock.settimeout(75)
+        try:
+            room = None
+            for observer in (b,c):
+                self.assert_room_event(observer,'player_left',rid,pa,names[0])
+                updated = self.receive_room_state(observer,rid)
+                self.assertNotIn(pa,{m['pid'] for m in updated['members']})
+                self.assertIn(updated['owner'],{pb,pc})
+                self.assert_seats(updated,{pb:False,pc:False})
+                if room is not None:
+                    self.assertEqual(updated,room)
+                room = updated
+            self.assertGreaterEqual(time.monotonic()-started,59)
+        finally:
+            for observer in (b,c):
+                observer.sock.settimeout(TIMEOUT)
+        self.assertEqual(self.get_room_state(b),room)
+        deadline = time.monotonic()+TIMEOUT
+        while solo_rid in self.room_list(b):
+            self.assertLess(time.monotonic(),deadline,'Empty expired room not removed')
+            time.sleep(.05)
+        self.cleanup_game_room([b,c],[pb,pc],names[1:],rid)
+        self.assertNotIn(rid,self.room_list(b))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

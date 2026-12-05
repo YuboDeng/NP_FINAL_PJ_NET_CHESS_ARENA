@@ -40,7 +40,23 @@ void application::handle_msg(connid id, const std::string &msg) {
 
 
 void application::handle_disconnect(connid id) {
-    sessions.disconnect(id);
+    auto pid = sessions.disconnect(id);
+
+    if (!pid.has_value()) return;
+
+    matchmaking.leave_queue(*pid);
+
+    const room *r = rooms.find_room_by_pid(*pid);
+
+    if (r == nullptr) return;
+
+    roomid rid = r->rid;
+
+    rooms.leave_queue(*pid);
+
+    if (!r->current_game.has_value()) rooms.set_ready(*pid, false);
+
+    broadcast_room_state(rid);
 }
 
 void application::handle_tick() {
@@ -54,22 +70,38 @@ void application::handle_tick() {
         auto gid = games.disconnect_forfeit(s.pid, deadline);
 
         if (gid.has_value()) settle_game(*gid);
-        
     }
 
     auto expired_games = games.check_timeout();
 
     for (gameid gid : expired_games) settle_game(gid);
     
+
     for (const auto &s : expired) {
+        matchmaking.leave_queue(s.pid);
         rooms.clear_join_requests(s.pid);
 
-        // TODO: Complete room lifecycle cleanup
-        if (rooms.find_room_by_pid(s.pid) != nullptr) continue;
+        if (games.find_game_by_pid(s.pid).has_value()) continue;
 
-        if (games.find_game_by_pid(s.pid)) continue;
+        if (rooms.find_room_by_pid(s.pid) != nullptr) {
+            auto rid = rooms.leave_room(s.pid);
+
+            if (!rid.has_value()) continue;
+
+            broadcast_room(*rid, {
+                {"type", "player_left"},
+                {"rid", *rid},
+                {"pid", s.pid},
+                {"username", s.username}
+            });
+
+            fill_online_seats(*rid);
+            broadcast_room_state(*rid);
+        }
 
         sessions.remove_session(s.pid);
+
+        process_matchmaking();
     }
 }
 
@@ -178,6 +210,11 @@ json application::handle_authenticated(
     else if (type == "offer_draw") return handle_offer_draw(s, request);
     else if (type == "respond_draw") return handle_respond_draw(s, request);
     else if (type == "claim_draw") return handle_claim_draw(s, request);
+    else if (type == "join_matchmaking") return handle_join_matchmaking(s, request);
+    else if (type == "leave_matchmaking") return handle_leave_matchmaking(s);
+    else if (type == "room_chat") return handle_room_chat(s, request);
+    else if (type == "get_matchmaking_state") return handle_get_matchmaking_state(s);
+    
     
     return {
         {"type", "error"},
@@ -337,7 +374,7 @@ json application::handle_leave_room(const session &s) {
         {"username", s.username}
     });
 
-    rooms.fill_seats(*rid);
+    fill_online_seats(*rid);
 
     broadcast_room_state(*rid);
 
@@ -959,7 +996,7 @@ json application::handle_leave_seat(const session &s) {
         };
     }
 
-    rooms.fill_seats(rid);
+    fill_online_seats(rid);
 
     broadcast_room_state(rid);
 
@@ -991,7 +1028,7 @@ json application::handle_join_queue(const session &s) {
         };
     }
 
-    rooms.fill_seats(rid);
+    fill_online_seats(rid);
 
     broadcast_room_state(rid);
 
@@ -1687,18 +1724,234 @@ void application::settle_game(gameid gid) {
 
     if (snapshot->rid.has_value()) {
         roomid rid = *snapshot->rid;
-
-        auto room_state = rooms.get_room_snapshot(rid);
-
-        if (room_state) {
-            for (playerid pid : room_state->waiting_queue) {
-                auto s = sessions.get_session_by_pid(pid);
-
-                if (!s || !s->cid.has_value()) rooms.leave_queue(pid);
-            }
-        }
-
-        rooms.fill_seats(rid);
+    
+        fill_online_seats(rid);
         broadcast_room_state(rid);
     }
+}
+
+void application::fill_online_seats(roomid rid) {
+    auto snapshot = rooms.get_room_snapshot(rid);
+
+    if (!snapshot) return;
+
+    if (snapshot->current_game.has_value()) return;
+
+    for (playerid pid : snapshot->waiting_queue) {
+        auto s = sessions.get_session_by_pid(pid);
+
+        if (!s || !s->cid.has_value()) rooms.leave_queue(pid);
+    }
+
+    rooms.fill_seats(rid);
+}
+
+json application::handle_join_matchmaking(const session &s, const json &request) {
+    if (!is_in_lobby(s.pid)) {
+        return {
+            {"type", "join_matchmaking"},
+            {"success", false},
+            {"error", "player_busy"}
+        };
+    }
+
+    std::string mode = request.at("mode").get<std::string>();
+
+    matchmaking_type type;
+
+    if (mode == "random") type = matchmaking_type::RANDOM;
+    else if (mode == "rated") type = matchmaking_type::RATED;
+    else {
+        return {
+            {"type", "join_matchmaking"},
+            {"success", false},
+            {"error", "invalid_matchmaking_type"}
+        };
+    }
+
+    const auto &minutes_json = request.at("minutes");
+
+    if (!minutes_json.is_number_integer() ||
+        (minutes_json != 1 &&
+         minutes_json != 3 &&
+         minutes_json != 5 &&
+         minutes_json != 10)) {
+        return {
+            {"type", "join_matchmaking"},
+            {"success", false},
+            {"error", "invalid_minutes"}
+        };
+    }
+
+    int minutes = minutes_json.get<int>();
+
+    std::optional<int> rating = std::nullopt;
+
+    if (type == matchmaking_type::RATED) {
+        if (!s.uid.has_value()) {
+            return {
+                {"type", "join_matchmaking"},
+                {"success", false},
+                {"error", "registered_account_required"}
+            };
+        }
+
+        auto category = ratings.get_category(minutes);
+
+        auto record = category? ratings.get_rating(*s.uid, *category) : std::nullopt;
+
+        if (!record.has_value()) {
+            return {
+                {"type", "join_matchmaking"},
+                {"success", false},
+                {"error", "rating_not_available"}
+            };
+        }
+
+        rating = record->rating;
+    }
+
+    if (!matchmaking.join_queue(s.pid, type, minutes, rating)) {
+        return {
+            {"type", "join_matchmaking"},
+            {"success", false},
+            {"error", "join_matchmaking_failed"}
+        };
+    }
+
+    rooms.clear_join_requests(s.pid);
+
+    return {
+        {"type", "join_matchmaking"},
+        {"success", true},
+        {"mode", mode},
+        {"minutes", minutes}
+    };
+}
+
+json application::handle_leave_matchmaking(const session &s) {
+    if (!matchmaking.leave_queue(s.pid)) {
+        return {
+            {"type", "leave_matchmaking"},
+            {"success", false},
+            {"error", "leave_matchmaking_failed"}
+        };
+    }
+
+    return {
+        {"type", "leave_matchmaking"},
+        {"success", true}
+    };
+}
+
+void application::process_matchmaking() {
+    auto matches = matchmaking.match_players();
+
+    for (const auto &match : matches) {
+        auto s1 = sessions.get_session_by_pid(match.p1);
+        auto s2 = sessions.get_session_by_pid(match.p2);
+
+        if (!s1 || !s2 ||
+            !s1->cid || !s2->cid ||
+            !is_in_lobby(match.p1) ||
+            !is_in_lobby(match.p2)) {
+
+            json message = {
+                {"type", "matchmaking_failed"},
+                {"error", "player_unavailable"}
+            };
+
+            send_to_player(match.p1, message);
+            send_to_player(match.p2, message);
+
+            continue;
+        }
+
+        auto gid = games.create_game(
+            std::nullopt,
+            match.p1,
+            match.p2,
+            match.settings
+        );
+
+        if (!gid.has_value()) {
+            json message = {
+                {"type", "matchmaking_failed"},
+                {"error", "game_creation_failed"}
+            };
+
+            send_to_player(match.p1, message);
+            send_to_player(match.p2, message);
+
+            continue;
+        }
+
+        json message = {
+            {"type", "game_started"},
+            {"rid", nullptr},
+            {"gid", *gid}
+        };
+
+        send_to_player(match.p1, message);
+        send_to_player(match.p2, message);
+
+        broadcast_game_state(*gid);
+    }
+}
+
+json application::handle_room_chat(const session &s, const json &request) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "room_chat"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    std::string message = request.at("message").get<std::string>();
+
+    if (message.empty() || message.size() > 1024) {
+        return {
+            {"type", "room_chat"},
+            {"success", false},
+            {"error", "invalid_message"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    broadcast_room(rid, {
+        {"type", "chat_message"},
+        {"rid", rid},
+        {"pid", s.pid},
+        {"username", s.username},
+        {"message", message}
+    });
+
+    return {
+        {"type", "room_chat"},
+        {"success", true}
+    };
+}
+
+json application::handle_get_matchmaking_state(const session &s) {
+    auto request = matchmaking.get_request(s.pid);
+
+    if (!request.has_value()) {
+        return {
+            {"type", "get_matchmaking_state"},
+            {"success", true},
+            {"queued", false}
+        };
+    }
+
+    return {
+        {"type", "get_matchmaking_state"},
+        {"success", true},
+        {"queued", true},
+        {"mode", request->type == matchmaking_type::RANDOM? "random" : "rated"},
+        {"minutes", request->minutes}
+    };
 }

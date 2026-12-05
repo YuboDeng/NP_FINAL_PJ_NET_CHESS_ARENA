@@ -59,9 +59,18 @@ class application : public tcp_serv {
     json handle_respond_draw(const session &s, const json &request);
     json handle_claim_draw(const session &s, const json &request);
 
+    // matchmaking handlers
+    json handle_join_matchmaking(const session &s, const json &request);
+    json handle_leave_matchmaking(const session &s);
+    json handle_get_matchmaking_state(const session &s);
+
+    json handle_room_chat(const session &s, const json &request);
+
     // cross manager handler 
     void try_start_room_game(roomid rid);
     void settle_game(gameid gid);
+    void fill_online_seats(roomid rid);
+    void process_matchmaking();
 
     // validation
     bool is_in_lobby(playerid pid);
