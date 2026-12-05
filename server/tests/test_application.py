@@ -1221,9 +1221,11 @@ class ApplicationTests(unittest.TestCase):
                 self.assertEqual(set(m), {'uci','white_time','black_time'})
                 self.assertGreaterEqual(m['white_time'], 0)
                 self.assertGreaterEqual(m['black_time'], 0)
-            room = self.receive_room_state(c, state['rid'])
-            self.assertIsNone(room['current_game'])
-            self.assertTrue(all(not p['ready'] for p in room['players']))
+            room = None
+            if state['rid'] is not None:
+                room = self.receive_room_state(c, state['rid'])
+                self.assertIsNone(room['current_game'])
+                self.assertTrue(all(not p['ready'] for p in room['players']))
             if final_state is not None:
                 self.assertEqual(gs, final_state)
                 self.assertEqual(event, final_message)
@@ -1675,6 +1677,519 @@ class ApplicationTests(unittest.TestCase):
             time.sleep(.05)
         self.cleanup_game_room([b,c],[pb,pc],names[1:],rid)
         self.assertNotIn(rid,self.room_list(b))
+
+
+    # Matchmaking integration (MVP; registered/rated success awaits DB login).
+    def enqueue_matchmaking(self, c, minutes=5, mode='random', **extra):
+        self.assertEqual(c.request({'type':'join_matchmaking','mode':mode,
+                                    'minutes':minutes,**extra}),
+                         {'type':'join_matchmaking','success':True,
+                          'mode':mode,'minutes':minutes})
+
+    def cancel_matchmaking(self, c, **extra):
+        self.assertEqual(c.request({'type':'leave_matchmaking',**extra}),
+                         {'type':'leave_matchmaking','success':True})
+
+    def receive_direct_start(self, clients, pids, minutes=5):
+        expected = None
+        for c in clients:
+            event = c.receive()
+            self.assertEqual(set(event), {'type','rid','gid'})
+            self.assertEqual(event['type'], 'game_started')
+            self.assertIsNone(event['rid'])
+            self.assertIs(type(event['gid']), int)
+            state = self.validate_game_state(c.receive(),event['gid'],None)
+            self.assertEqual(state['settings'],{'minutes':minutes,'rated':False})
+            self.assertEqual({state['white'],state['black']},set(pids))
+            self.assertEqual(state['fen'],self.INITIAL_FEN)
+            self.assertEqual(state['revision'],0)
+            self.assertTrue(state['white_turn'])
+            self.assertIsNone(state['result'])
+            self.assertIsNone(state['draw_offer'])
+            self.assertEqual(state['black_time'],minutes*60000)
+            if expected is not None:
+                self.assertEqual(state,expected)
+            expected = state
+        return expected
+
+    def start_direct_game(self, clients, pids, minutes=5):
+        for c in clients:
+            self.enqueue_matchmaking(c,minutes)
+        return self.receive_direct_start(clients,pids,minutes)
+
+    def test_74_matchmaking_join_cancel_and_lobby_restrictions(self):
+        a,b = self.client(),self.client()
+        pa,pb = self.login(a,'QueueA'),self.login(b,'QueueB')
+        rid = self.create_room(b)
+        self.enqueue_matchmaking(a,3)
+        self.assert_error(a.request({'type':'join_matchmaking','mode':'random','minutes':3}),
+                          'join_matchmaking','player_busy')
+        self.assert_error(a.request(self.room_request()),'create_room','player_busy')
+        self.assert_error(a.request({'type':'join_room','rid':rid}),'join_room','player_busy')
+        self.assert_error(a.request({'type':'logout'}),'logout','player_busy')
+        self.assert_error(b.request({'type':'join_matchmaking','mode':'random','minutes':3}),
+                          'join_matchmaking','player_busy')
+        self.assert_error(b.request({'type':'leave_matchmaking','pid':pa}),
+                          'leave_matchmaking','leave_matchmaking_failed')
+        self.cancel_matchmaking(a,pid=pb)
+        self.assert_error(a.request({'type':'leave_matchmaking'}),
+                          'leave_matchmaking','leave_matchmaking_failed')
+        self.join_room(a,rid,pa,'QueueA',(b,))
+        self.leave_room(a,rid,pa,'QueueA',(b,))
+        self.leave_room(b,rid,pb,'QueueB')
+        self.assertIs(a.request({'type':'logout'}).get('success'),True)
+
+    def test_75_matchmaking_validation_and_rated_guest_rejection(self):
+        anon,c = self.client(),self.client()
+        valid = {'type':'join_matchmaking','mode':'random','minutes':5}
+        self.assert_error(anon.request(valid),'join_matchmaking','not_logged_in')
+        self.assert_error(anon.request({'type':'leave_matchmaking'}),
+                          'leave_matchmaking','not_logged_in')
+        self.login(c,'Validation')
+        for mode in ('invalid','RANDOM',''):
+            self.assert_error(c.request({**valid,'mode':mode}),
+                              'join_matchmaking','invalid_matchmaking_type')
+        for mode in (None,True,1,[],{}):
+            self.assert_error(c.request({**valid,'mode':mode}),'error','invalid_request')
+        for minutes in (0,2,4,15,-1,5.0,'5',True,None,2**64):
+            self.assert_error(c.request({**valid,'minutes':minutes}),
+                              'join_matchmaking','invalid_minutes')
+        for missing in ('mode','minutes'):
+            self.assert_error(c.request({k:v for k,v in valid.items() if k!=missing}),
+                              'error','invalid_request')
+        self.assert_error(c.request({**valid,'mode':'rated','uid':1,'rating':1200}),
+                          'join_matchmaking','registered_account_required')
+        self.assert_error(c.request({'type':'leave_matchmaking'}),
+                          'leave_matchmaking','leave_matchmaking_failed')
+        self.enqueue_matchmaking(c)
+        self.cancel_matchmaking(c)
+
+    def test_76_matchmaking_clears_private_join_requests(self):
+        a,b = self.client(),self.client()
+        pa,pb = self.login(a,'PrivateOwner'),self.login(b,'Applicant')
+        rid = self.create_room(a,is_private=True)
+        self.submit_join_request(b,a,rid,pb,'Applicant')
+        self.enqueue_matchmaking(b)
+        self.assertEqual(self.pending_requests(a,rid),{})
+        self.assert_error(a.request({'type':'approve_join_request','pid':pb}),
+                          'approve_join_request','applicant_busy')
+        self.cancel_matchmaking(b)
+        self.assertEqual(self.pending_requests(a,rid),{})
+        self.submit_join_request(b,a,rid,pb,'Applicant')
+        self.approve_request(a,b,rid,pb,'Applicant')
+        self.leave_room(b,rid,pb,'Applicant',(a,))
+        self.leave_room(a,rid,pa,'PrivateOwner')
+
+    def test_77_direct_game_moves_history_resignation_and_rematch(self):
+        clients = [self.client(),self.client()]
+        pids = [self.login(c,'Direct'+str(i)) for i,c in enumerate(clients)]
+        outsider = self.client(); self.login(outsider,'Outsider')
+        gids = set()
+        for _ in range(2):
+            state = self.start_direct_game(clients,pids,5)
+            gid = state['gid']
+            self.assertNotIn(gid,gids); gids.add(gid)
+            for c in clients:
+                self.assert_error(c.request({'type':'get_room_state'}),
+                                  'get_room_state','not_in_room')
+                self.assert_error(c.request({'type':'leave_matchmaking'}),
+                                  'leave_matchmaking','leave_matchmaking_failed')
+                self.assert_error(c.request({'type':'join_matchmaking','mode':'random','minutes':5}),
+                                  'join_matchmaking','player_busy')
+                self.assert_error(c.request(self.room_request()),'create_room','player_busy')
+                self.assert_error(c.request({'type':'logout'}),'logout','player_busy')
+                self.game_query(c,state)
+                self.history_query(c,state,[])
+            for kind in ('get_game_state','get_game_history','make_move','resign','offer_draw'):
+                self.assert_error(outsider.request({'type':kind,'gid':gid,'revision':0,'uci':'e2e4'}),
+                                  kind,'game_not_accessible')
+            moves = ['e2e4','e7e5','g1f3']
+            for uci in moves:
+                state = self.play_move(clients,pids,state,uci)
+            self.history_query(clients[1],state,moves)
+            final,room,event = self.resign_game(clients,pids,state,moves=moves)
+            self.assertIsNone(room)
+            self.assertIsNone(event['rid'])
+            self.assertIsNone(event['rating'])
+            self.assertEqual(final['revision'],len(moves))
+            # Outsider must not receive any game broadcasts.
+            self.room_list(outsider)
+        for c in clients:
+            self.assertIs(c.request({'type':'logout'}).get('success'),True)
+
+    def test_78_matchmaking_time_control_isolation_and_cancel(self):
+        a,b,c,d = clients = [self.client() for _ in range(4)]
+        pa,pb,pc,pd = pids = [self.login(x,'Time'+str(i)) for i,x in enumerate(clients)]
+        self.enqueue_matchmaking(a,1)
+        self.enqueue_matchmaking(b,5)
+        # If incorrectly paired across time controls, a pending game event
+        # will violate the exact cancellation response below.
+        self.cancel_matchmaking(a)
+        self.enqueue_matchmaking(c,5)
+        first = self.receive_direct_start([b,c],[pb,pc],5)
+        self.enqueue_matchmaking(a,1)
+        self.enqueue_matchmaking(d,1)
+        second = self.receive_direct_start([a,d],[pa,pd],1)
+        self.assertNotEqual(first['gid'],second['gid'])
+        self.assert_error(a.request({'type':'get_game_state','gid':first['gid']}),
+                          'get_game_state','game_not_accessible')
+        self.assert_error(b.request({'type':'get_game_history','gid':second['gid']}),
+                          'get_game_history','game_not_accessible')
+        self.resign_game([b,c],[pb,pc],first)
+        self.game_query(a,second)
+        self.resign_game([a,d],[pa,pd],second)
+
+    def test_79_matchmaking_disconnect_removes_queue_entry(self):
+        old = self.client(); old_pid = self.login(old,'DisconnectedQueue')
+        self.enqueue_matchmaking(old,3)
+        old.sock.shutdown(socket.SHUT_RDWR)
+        old.close()
+        # Allow the server to process EOF and deferred cleanup; queue status
+        # is not exposed by the public protocol at this checkpoint.
+        time.sleep(.3)
+        a,b = self.client(),self.client()
+        pa,pb = self.login(a,'ReplacementA'),self.login(b,'ReplacementB')
+        self.enqueue_matchmaking(a,3)
+        self.enqueue_matchmaking(b,3)
+        state = self.receive_direct_start([a,b],[pa,pb],3)
+        self.assertNotIn(old_pid,{state['white'],state['black']})
+        self.resign_game([a,b],[pa,pb],state)
+
+    def test_80_direct_game_draw_agreement(self):
+        clients = [self.client(),self.client()]
+        pids = [self.login(c,'Draw'+str(i)) for i,c in enumerate(clients)]
+        state = self.start_direct_game(clients,pids,10)
+        white = clients[pids.index(state['white'])]
+        black = clients[pids.index(state['black'])]
+        state = self.draw_update(clients,state,white,'offer_draw',state['white'])
+        state = self.draw_update(clients,state,black,'respond_draw',None,accept=False)
+        state = self.draw_update(clients,state,black,'offer_draw',state['black'])
+        white.send({'type':'respond_draw','gid':state['gid'],'accept':True})
+        final,room,event = self.receive_final(clients,state,'draw','draw_agreement',[],white,'respond_draw')
+        self.assertIsNone(room)
+        self.assertEqual(final['revision'],0)
+        self.assertIsNone(event['rating'])
+
+    def test_81_direct_game_checkmate_and_room_reentry(self):
+        clients = [self.client(),self.client()]
+        pids = [self.login(c,'Mate'+str(i)) for i,c in enumerate(clients)]
+        state = self.start_direct_game(clients,pids,5)
+        moves = ['f2f3','e7e5','g2g4','d8h4']
+        for uci in moves[:-1]:
+            state = self.play_move(clients,pids,state,uci)
+        final,room,event = self.play_move(clients,pids,state,moves[-1],('black_win','checkmate'),moves)
+        self.assertIsNone(room)
+        self.assertEqual(final['revision'],4)
+        a,b = clients; pa,pb = pids
+        rid = self.create_room(a)
+        self.join_room(b,rid,pb,'Mate1',(a,))
+        self.leave_room(b,rid,pb,'Mate1',(a,))
+        self.leave_room(a,rid,pa,'Mate0')
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1',
+                         'optional real 60-second direct game disconnect test')
+    def test_82_direct_game_disconnect_forfeit(self):
+        clients = [self.client(),self.client()]
+        pids = [self.login(c,'DirectDisconnect'+str(i)) for i,c in enumerate(clients)]
+        state = self.start_direct_game(clients,pids,3)
+        white = clients[pids.index(state['white'])]
+        black = clients[pids.index(state['black'])]
+        white.close()
+        black.sock.settimeout(75)
+        try:
+            final,room,event = self.receive_final([black],state,'black_win','disconnect',[])
+            self.assertIsNone(room)
+            self.assertGreater(final['white_time'],0)
+            self.assertEqual(final['black_time'],180000)
+            self.assertIsNone(event['rid'])
+        finally:
+            black.sock.settimeout(TIMEOUT)
+        self.enqueue_matchmaking(black)
+        self.cancel_matchmaking(black)
+
+
+    # Final core MVP: room chat and matchmaking state query.
+    def test_83_room_chat_broadcast_and_room_isolation(self):
+        a,b,c,d = [self.client() for _ in range(4)]
+        pa,pb,pc,pd = [self.login(x,n) for x,n in zip((a,b,c,d),('Alice','Bob','Spectator','Outsider'))]
+        rid = self.create_room(a)
+        self.join_room(b,rid,pb,'Bob',(a,))
+        self.join_room(c,rid,pc,'Spectator',(a,b))
+        other_rid = self.create_room(d)
+        for sender,pid,name,message in ((a,pa,'Alice','Good luck!'),
+                                        (c,pc,'Spectator','加油！\nNice move!')):
+            sender.send({'type':'room_chat','message':message,
+                         'pid':pd,'rid':other_rid,'username':'Forged'})
+            expected = {'type':'chat_message','rid':rid,'pid':pid,
+                        'username':name,'message':message}
+            for member in (a,b,c):
+                self.assertEqual(member.receive(),expected)
+                if member is sender:
+                    self.assertEqual(member.receive(),{'type':'room_chat','success':True})
+            # A normal query must be the next message in the unrelated room.
+            self.get_room_state(d)
+        self.leave_room(c,rid,pc,'Spectator',(a,b))
+        self.leave_room(b,rid,pb,'Bob',(a,))
+        self.leave_room(a,rid,pa,'Alice')
+        self.leave_room(d,other_rid,pd,'Outsider')
+
+    def test_84_room_chat_validation_and_membership(self):
+        a,b,anon = self.client(),self.client(),self.client()
+        pa,pb = self.login(a,'Owner'),self.login(b,'Applicant')
+        rid = self.create_room(a,is_private=True)
+        self.assert_error(anon.request({'type':'room_chat','message':'hello'}),
+                          'room_chat','not_logged_in')
+        self.assert_error(b.request({'type':'room_chat','message':'hello','rid':rid}),
+                          'room_chat','not_in_room')
+        self.submit_join_request(b,a,rid,pb,'Applicant')
+        self.assert_error(b.request({'type':'room_chat','message':'hello'}),
+                          'room_chat','not_in_room')
+        for message in ('','a'*1025,'棋'*342):
+            self.assert_error(a.request({'type':'room_chat','message':message}),
+                              'room_chat','invalid_message')
+        for request in ({'type':'room_chat'}, {'type':'room_chat','message':None},
+                        {'type':'room_chat','message':123}, {'type':'room_chat','message':[]}):
+            self.assert_error(a.request(request),'error','invalid_request')
+        # Exactly 1024 UTF-8 bytes is permitted; unapproved applicants cannot see it.
+        message = '棋'*341+'a'
+        self.assertEqual(len(message.encode('utf-8')),1024)
+        a.send({'type':'room_chat','message':message})
+        self.assertEqual(a.receive(),{'type':'chat_message','rid':rid,'pid':pa,
+                                      'username':'Owner','message':message})
+        self.assertEqual(a.receive(),{'type':'room_chat','success':True})
+        self.room_list(b)
+        # Rejection notifies the applicant, so drain that event before cleanup.
+        a.send({'type':'reject_join_request','pid':pb})
+        self.assertEqual(b.receive(),{'type':'join_request_rejected','rid':rid})
+        self.assertEqual(a.receive(),{'type':'reject_join_request','success':True,'rid':rid,'pid':pb})
+        self.leave_room(a,rid,pa,'Owner')
+
+    def test_85_matchmaking_state_query_lifecycle(self):
+        a,b,anon = self.client(),self.client(),self.client()
+        pa,pb = self.login(a,'QueryA'),self.login(b,'QueryB')
+        request = {'type':'get_matchmaking_state'}
+        idle = {'type':'get_matchmaking_state','success':True,'queued':False}
+        self.assert_error(anon.request(request),'get_matchmaking_state','not_logged_in')
+        self.assertEqual(a.request(request),idle)
+        self.enqueue_matchmaking(a,5)
+        queued = {'type':'get_matchmaking_state','success':True,'queued':True,
+                  'mode':'random','minutes':5}
+        self.assertEqual(a.request(request),queued)
+        self.assertEqual(b.request({**request,'pid':pa}),idle)
+        self.cancel_matchmaking(a)
+        self.assertEqual(a.request(request),idle)
+        self.enqueue_matchmaking(a,3)
+        self.assertEqual(a.request(request),{**queued,'minutes':3})
+        self.enqueue_matchmaking(b,3)
+        state = self.receive_direct_start([a,b],[pa,pb],3)
+        for c in (a,b):
+            self.assertEqual(c.request(request),idle)
+        self.resign_game([a,b],[pa,pb],state)
+        for c in (a,b):
+            self.assertEqual(c.request(request),idle)
+
+    # Arena daily statistics and direct-game rematch integration.
+    def test_86_arena_daily_statistics_accumulation(self):
+        clients,pids,names,rid = self.game_room(n=4,mode='arena')
+        a,b,c,d = clients
+        pa,pb,pc,pd = pids
+        state = self.start_game(clients,pids,rid)
+        _,room,_ = self.resign_game(clients,pids,state,actor=b)
+        self.assertEqual(room['arena'], {'champion':pa,'win_streak':1,
+            'daily_streak':1,'daily_highest_streak':1,'daily_champion':pa,
+            'highest_win_streak':1,'record_holder':pa,'total_defenses':0})
+        state = self.start_game(clients,pids,rid,seats=(a,c))
+        _,room,_ = self.resign_game(clients,pids,state,actor=c)
+        self.assertEqual(room['arena'], {'champion':pa,'win_streak':2,
+            'daily_streak':2,'daily_highest_streak':2,'daily_champion':pa,
+            'highest_win_streak':2,'record_holder':pa,'total_defenses':1})
+        state = self.start_game(clients,pids,rid,seats=(a,d))
+        state = self.draw_update(clients,state,a,'offer_draw',pa)
+        d.send({'type':'respond_draw','gid':state['gid'],'accept':True})
+        _,after,_ = self.receive_final(clients,state,'draw','draw_agreement',[],d,'respond_draw')
+        self.assertEqual(after['arena'],room['arena'])
+        self.assert_seats(after,{pa:False,pd:False})
+        state = self.start_game(clients,pids,rid,seats=(a,d))
+        _,room,_ = self.resign_game(clients,pids,state,actor=a)
+        self.assertEqual(room['arena'], {'champion':pd,'win_streak':1,
+            'daily_streak':1,'daily_highest_streak':2,'daily_champion':pa,
+            'highest_win_streak':2,'record_holder':pa,'total_defenses':1})
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def rematch_pair(self, minutes=5):
+        a,b = clients = [self.client(),self.client()]
+        pids = [self.login(a,'RematchA'),self.login(b,'RematchB')]
+        state = self.start_direct_game(clients,pids,minutes)
+        self.resign_game(clients,pids,state)
+        return clients,pids,state
+
+    def request_rematch(self, requester, opponent, gid, pid, username):
+        requester.send({'type':'request_rematch','gid':gid})
+        self.assertEqual(opponent.receive(), {'type':'rematch_request','gid':gid,
+                                              'pid':pid,'username':username})
+        self.assertEqual(requester.receive(), {'type':'request_rematch','success':True,'gid':gid})
+
+    def test_87_direct_rematch_accept_and_consecutive_games(self):
+        clients,pids,state = self.rematch_pair(3)
+        a,b = clients
+        old_gids = {state['gid']}
+        for _ in range(2):
+            gid = state['gid']
+            self.request_rematch(a,b,gid,pids[0],'RematchA')
+            b.send({'type':'respond_rematch','gid':gid,'accept':True})
+            state = self.receive_direct_start(clients,pids,3)
+            self.assertNotIn(state['gid'],old_gids)
+            old_gids.add(state['gid'])
+            self.assertEqual(b.receive(), {'type':'respond_rematch','success':True,
+                                           'gid':gid,'new_gid':state['gid']})
+            self.assert_error(a.request({'type':'request_rematch','gid':gid}),
+                              'request_rematch','rematch_not_available')
+            self.history_query(a,state,[])
+            state = self.play_move(clients,pids,state,'e2e4')
+            self.resign_game(clients,pids,state,moves=['e2e4'])
+        for c in clients:
+            self.assertEqual(c.request({'type':'logout'}),{'type':'logout','success':True})
+
+    def test_88_rematch_decline_and_replay_rejection(self):
+        clients,pids,state = self.rematch_pair()
+        a,b = clients; gid = state['gid']
+        self.request_rematch(a,b,gid,pids[0],'RematchA')
+        b.send({'type':'respond_rematch','gid':gid,'accept':False})
+        self.assertEqual(a.receive(),{'type':'rematch_rejected','gid':gid})
+        self.assertEqual(b.receive(),{'type':'respond_rematch','success':True,'gid':gid})
+        for c in clients:
+            self.assert_error(c.request({'type':'request_rematch','gid':gid}),
+                              'request_rematch','rematch_not_available')
+            self.assert_error(c.request({'type':'respond_rematch','gid':gid,'accept':True}),
+                              'respond_rematch','rematch_not_available')
+        self.enqueue_matchmaking(a)
+        self.cancel_matchmaking(a)
+
+    def test_89_rematch_authorization_validation_and_duplicate_offer(self):
+        clients,pids,state = self.rematch_pair()
+        a,b = clients; gid = state['gid']
+        outsider,anon = self.client(),self.client()
+        po = self.login(outsider,'Outsider')
+        for kind in ('request_rematch','respond_rematch'):
+            req = {'type':kind,'gid':gid,'accept':True}
+            self.assert_error(anon.request(req),kind,'not_logged_in')
+            self.assert_error(outsider.request({**req,'pid':pids[0]}),kind,'rematch_not_available')
+            for invalid in (-1,1.5,'bad',None,True):
+                self.assert_error(a.request({**req,'gid':invalid}),kind,'invalid_gid')
+            self.assert_error(a.request({'type':kind}),'error','invalid_request')
+        self.assert_error(b.request({'type':'respond_rematch','gid':gid,'accept':True}),
+                          'respond_rematch','rematch_not_available')
+        self.request_rematch(a,b,gid,pids[0],'RematchA')
+        for c in clients:
+            self.assert_error(c.request({'type':'request_rematch','gid':gid}),
+                              'request_rematch','rematch_already_requested')
+        self.assert_error(a.request({'type':'respond_rematch','gid':gid,'accept':True}),
+                          'respond_rematch','rematch_not_available')
+        self.assert_error(outsider.request({'type':'respond_rematch','gid':gid,'accept':True}),
+                          'respond_rematch','rematch_not_available')
+        for invalid in (None,1,'true',[]):
+            self.assert_error(b.request({'type':'respond_rematch','gid':gid,'accept':invalid}),
+                              'error','invalid_request')
+        b.send({'type':'respond_rematch','gid':gid,'accept':False})
+        self.assertEqual(a.receive(),{'type':'rematch_rejected','gid':gid})
+        self.assertEqual(b.receive(),{'type':'respond_rematch','success':True,'gid':gid})
+        self.room_list(outsider)
+
+    def test_90_rematch_cancel_on_entering_other_activity(self):
+        for activity in ('queue','create','join','approve'):
+            with self.subTest(activity=activity):
+                clients,pids,state = self.rematch_pair()
+                a,b = clients; gid = state['gid']
+                self.request_rematch(a,b,gid,pids[0],'RematchA')
+                if activity == 'queue':
+                    self.enqueue_matchmaking(b)
+                elif activity == 'create':
+                    rid = self.create_room(b)
+                else:
+                    owner = self.client(); po = self.login(owner,'Owner')
+                    rid = self.create_room(owner,is_private=(activity=='approve'))
+                    if activity == 'join':
+                        self.join_room(b,rid,pids[1],'RematchB',(owner,))
+                    else:
+                        self.submit_join_request(b,owner,rid,pids[1],'RematchB')
+                        self.approve_request(owner,b,rid,pids[1],'RematchB')
+                self.assertEqual(a.receive(),{'type':'rematch_cancelled','gid':gid})
+                self.assert_error(a.request({'type':'request_rematch','gid':gid}),
+                                  'request_rematch','rematch_not_available')
+                if activity == 'queue':
+                    self.cancel_matchmaking(b)
+                elif activity == 'create':
+                    self.leave_room(b,rid,pids[1],'RematchB')
+                else:
+                    self.leave_room(b,rid,pids[1],'RematchB',(owner,))
+                    self.leave_room(owner,rid,po,'Owner')
+                self.assert_error(b.request({'type':'respond_rematch','gid':gid,'accept':True}),
+                                  'respond_rematch','rematch_not_available')
+                for c in clients:
+                    self.assertEqual(c.request({'type':'logout'}),{'type':'logout','success':True})
+
+    def test_91_rematch_cancel_on_disconnect_and_logout(self):
+        for action in ('disconnect','logout'):
+            with self.subTest(action=action):
+                clients,pids,state = self.rematch_pair()
+                a,b = clients; gid = state['gid']
+                self.request_rematch(a,b,gid,pids[0],'RematchA')
+                if action == 'disconnect':
+                    a.close()
+                else:
+                    self.assertEqual(a.request({'type':'logout'}),{'type':'logout','success':True})
+                self.assertEqual(b.receive(),{'type':'rematch_cancelled','gid':gid})
+                self.assert_error(b.request({'type':'respond_rematch','gid':gid,'accept':True}),
+                                  'respond_rematch','rematch_not_available')
+                self.enqueue_matchmaking(b)
+                self.cancel_matchmaking(b)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_MIDNIGHT_TEST') == '1',
+                         'optional real UTC+8 midnight boundary test')
+    def test_92_arena_daily_midnight_settlement(self):
+        # Run only this test on a fresh server 15-90 seconds before Taiwan midnight.
+        # Both machines must have synchronized wall clocks. No clock mutation.
+        from datetime import datetime, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        now = datetime.now(tz)
+        midnight = (now + timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+        remaining = (midnight-now).total_seconds()
+        if not 15 <= remaining <= 90:
+            self.skipTest('start this test 15-90 seconds before UTC+8 midnight')
+        clients,pids,names,rid = self.game_room(n=3,mode='arena')
+        a,b,c = clients; pa,pb,pc = pids
+        outsider = self.client(); self.login(outsider,'MidnightOutsider')
+        other_rid = self.create_room(outsider)
+        state = self.start_game(clients,pids,rid)
+        _,room,_ = self.resign_game(clients,pids,state,actor=b)
+        self.assertEqual(room['arena']['daily_champion'],pa)
+        self.assertEqual(room['arena']['daily_highest_streak'],1)
+        remaining = (midnight-datetime.now(tz)).total_seconds()
+        self.assertGreater(remaining,0,'setup crossed midnight; rerun at next boundary')
+        expected = {'type':'daily_arena_result','rid':rid,'date':now.date().isoformat(),
+                    'champion':pa,'highest_streak':1}
+        reset = {**room['arena'],'daily_champion':None,'daily_streak':0,'daily_highest_streak':0}
+        for member in clients:
+            member.sock.settimeout(remaining+10)
+            try:
+                self.assertEqual(member.receive(),expected)
+                updated = self.receive_room_state(member,rid)
+                self.assertEqual(updated['arena'],reset)
+            finally:
+                member.sock.settimeout(TIMEOUT)
+        # Confirm no duplicate settlement on later ticks and no cross-room event.
+        time.sleep(1.2)
+        self.assertEqual(self.get_room_state(a)['arena'],reset)
+        self.get_room_state(outsider)
+        state = self.start_game(clients,pids,rid,seats=(a,c))
+        _,room,_ = self.resign_game(clients,pids,state,actor=c)
+        self.assertEqual(room['arena']['win_streak'],2)
+        self.assertEqual(room['arena']['daily_streak'],1)
+        self.assertEqual(room['arena']['daily_highest_streak'],1)
+        self.cleanup_game_room(clients,pids,names,rid)
+        # Outsider is sole member of another room; no arena event should have arrived.
+        self.assertEqual(self.get_room_state(outsider)['rid'],other_rid)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

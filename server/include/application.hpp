@@ -8,12 +8,23 @@
 #include "matchmaking.hpp"
 #include "rating.hpp"
 
+struct rematch_state {
+    playerid p1;
+    playerid p2;
+
+    game_settings settings;
+
+    std::optional<playerid> offered_by = std::nullopt;
+};
+
 class application : public tcp_serv {
     session_manager sessions;
     room_manager rooms;
     game_manager games;
     matchmaking_manager matchmaking;
     rating_manager ratings;
+
+    std::unordered_map<gameid, rematch_state> rematches;
 
     // authenciation 
     json handle_guest_login(connid id, const json &request);
@@ -37,6 +48,7 @@ class application : public tcp_serv {
     json handle_reject_join_request(const session &s, const json &request);
     json handle_cancel_join_request(const session &s, const json &request);
     json handle_get_pending_requests(const session &s);
+    json handle_room_chat(const session &s, const json &request);
 
     // owner related handler
     json handle_transfer_owner(const session &s, const json &request);
@@ -64,7 +76,9 @@ class application : public tcp_serv {
     json handle_leave_matchmaking(const session &s);
     json handle_get_matchmaking_state(const session &s);
 
-    json handle_room_chat(const session &s, const json &request);
+    // rematch handlers
+    json handle_request_rematch(const session &s, const json &request);
+    json handle_respond_rematch(const session &s, const json &request);
 
     // cross manager handler 
     void try_start_room_game(roomid rid);
@@ -94,7 +108,17 @@ class application : public tcp_serv {
 
     json serialize_room_state(const room_snapshot &snapshot) const;
     json serialize_game_state(const game_snapshot &snapshot) const;
+
+    // rematch 
+    bool can_rematch(const rematch_state &r);
+    void clear_rematch(playerid pid);
     
+    // advanced arena settings
+    static std::string get_arena_date();
+
+    std::string last_arena_date = get_arena_date();
+
+    void process_daily_arena();
 protected:
     void handle_msg(connid id, const std::string &msg) override;
     void handle_disconnect(connid id) override;

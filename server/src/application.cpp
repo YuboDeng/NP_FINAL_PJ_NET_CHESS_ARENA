@@ -1,5 +1,7 @@
 #include "application.hpp"
 #include <iostream>
+#include <ctime>
+#include <chrono>
 
 application::application(std::uint16_t port) : tcp_serv(port) {}
 
@@ -44,6 +46,8 @@ void application::handle_disconnect(connid id) {
 
     if (!pid.has_value()) return;
 
+    clear_rematch(*pid);
+
     matchmaking.leave_queue(*pid);
 
     const room *r = rooms.find_room_by_pid(*pid);
@@ -60,6 +64,8 @@ void application::handle_disconnect(connid id) {
 }
 
 void application::handle_tick() {
+    process_daily_arena();
+
     auto expired = sessions.get_expired_sessions();
 
     for (const auto &s : expired) {
@@ -101,8 +107,9 @@ void application::handle_tick() {
 
         sessions.remove_session(s.pid);
 
-        process_matchmaking();
     }
+
+    process_matchmaking();
 }
 
 json application::handle_guest_login(connid id, const json &request) {
@@ -214,6 +221,8 @@ json application::handle_authenticated(
     else if (type == "leave_matchmaking") return handle_leave_matchmaking(s);
     else if (type == "room_chat") return handle_room_chat(s, request);
     else if (type == "get_matchmaking_state") return handle_get_matchmaking_state(s);
+    else if (type == "request_rematch") return handle_request_rematch(s, request);
+    else if (type == "respond_rematch") return handle_respond_rematch(s, request);
     
     
     return {
@@ -1721,6 +1730,20 @@ void application::settle_game(gameid gid) {
     broadcast_game(*snapshot, message);
 
     games.remove_game(gid);
+    if (!snapshot->rid && !snapshot->training && !aborted &&
+        snapshot->white && snapshot->black) {
+
+        rematch_state r{
+            *snapshot->white,
+            *snapshot->black,
+            snapshot->settings
+        };
+
+        clear_rematch(r.p1);
+        clear_rematch(r.p2);
+
+        if (can_rematch(r)) rematches.emplace(gid, r);
+    }
 
     if (snapshot->rid.has_value()) {
         roomid rid = *snapshot->rid;
@@ -1953,5 +1976,261 @@ json application::handle_get_matchmaking_state(const session &s) {
         {"queued", true},
         {"mode", request->type == matchmaking_type::RANDOM? "random" : "rated"},
         {"minutes", request->minutes}
+    };
+}
+
+std::string application::get_arena_date() {
+    auto now = std::chrono::system_clock::now() + std::chrono::hours(8);
+
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+
+    std::tm tm{};
+
+    if (gmtime_r(&t, &tm) == nullptr) return "";
+
+    char date[11];
+
+    if (std::strftime(date, sizeof(date), "%Y-%m-%d", &tm) == 0) return "";
+
+    return date;
+}
+
+void application::process_daily_arena() {
+    std::string today = get_arena_date();
+
+    if (today.empty()) return;
+
+    if (last_arena_date.empty()) {
+        last_arena_date = today;
+        return;
+    }
+
+    if (today <= last_arena_date) return;
+
+    std::string settled_date = last_arena_date;
+
+    auto results = rooms.daily_arena_settlement();
+
+    last_arena_date = today;
+
+    for (const auto &result : results) {
+        broadcast_room(result.rid, {
+            {"type", "daily_arena_result"},
+            {"rid", result.rid},
+            {"date", settled_date},
+            {"champion", result.champion},
+            {"highest_streak", result.highest_streak}
+        });
+
+        // TODO: Persist daily arena result if needed
+    }
+
+    for (const auto &r : rooms.list_rooms()) {
+        if (r.mode == room_mode::ARENA) broadcast_room_state(r.rid);
+    }
+}
+
+bool application::can_rematch(const rematch_state &r) {
+    auto s1 = sessions.get_session_by_pid(r.p1);
+    auto s2 = sessions.get_session_by_pid(r.p2);
+
+    if (!s1 || !s2) return false;
+
+    if (!s1->cid || !s2->cid) return false;
+
+    if (!is_in_lobby(r.p1) || !is_in_lobby(r.p2)) return false;
+
+    if (r.settings.rated) {
+        if (!s1->uid || !s2->uid) return false;
+
+        if (*s1->uid == *s2->uid) return false;
+
+        if (!ratings.get_profile(*s1->uid) ||
+            !ratings.get_profile(*s2->uid))
+            return false;
+    }
+
+    return true;
+}
+
+void application::clear_rematch(playerid pid) {
+    for (auto it = rematches.begin(); it != rematches.end();) {
+
+        const auto &r = it->second;
+
+        if (r.p1 != pid && r.p2 != pid) {
+            it++;
+            continue;
+        }
+
+        playerid opponent = r.p1 == pid ? r.p2 : r.p1;
+
+        if (r.offered_by.has_value()) {
+            send_to_player(opponent, {
+                {"type", "rematch_cancelled"},
+                {"gid", it->first}
+            });
+        }
+
+        it = rematches.erase(it);
+    }
+}
+
+json application::handle_request_rematch(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "request_rematch"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    auto it = rematches.find(gid);
+
+    if (it == rematches.end() ||
+        (it->second.p1 != s.pid &&
+         it->second.p2 != s.pid)) {
+
+        return {
+            {"type", "request_rematch"},
+            {"success", false},
+            {"error", "rematch_not_available"}
+        };
+    }
+
+    auto &r = it->second;
+
+    if (!can_rematch(r)) {
+        return {
+            {"type", "request_rematch"},
+            {"success", false},
+            {"error", "player_unavailable"}
+        };
+    }
+
+    if (r.offered_by.has_value()) {
+        return {
+            {"type", "request_rematch"},
+            {"success", false},
+            {"error", "rematch_already_requested"}
+        };
+    }
+
+    r.offered_by = s.pid;
+
+    playerid opponent = r.p1 == s.pid ? r.p2 : r.p1;
+
+    send_to_player(opponent, {
+        {"type", "rematch_request"},
+        {"gid", gid},
+        {"pid", s.pid},
+        {"username", s.username}
+    });
+
+    return {
+        {"type", "request_rematch"},
+        {"success", true},
+        {"gid", gid}
+    };
+}
+
+json application::handle_respond_rematch(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "respond_rematch"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+    bool accept = request.at("accept").get<bool>();
+
+    auto it = rematches.find(gid);
+
+    if (it == rematches.end() ||
+        (it->second.p1 != s.pid && it->second.p2 != s.pid) ||
+        !it->second.offered_by || it->second.offered_by == s.pid) {
+
+        return {
+            {"type", "respond_rematch"},
+            {"success", false},
+            {"error", "rematch_not_available"}
+        };
+    }
+
+    auto r = it->second;
+
+    playerid requester = *r.offered_by;
+
+    if (!accept) {
+        rematches.erase(it);
+
+        send_to_player(requester, {
+            {"type", "rematch_rejected"},
+            {"gid", gid}
+        });
+
+        return {
+            {"type", "respond_rematch"},
+            {"success", true},
+            {"gid", gid}
+        };
+    }
+
+    if (!can_rematch(r)) {
+        clear_rematch(s.pid);
+
+        return {
+            {"type", "respond_rematch"},
+            {"success", false},
+            {"error", "player_unavailable"}
+        };
+    }
+
+    auto new_gid = games.create_game(
+        std::nullopt,
+        r.p1,
+        r.p2,
+        r.settings
+    );
+
+    if (!new_gid.has_value()) {
+        clear_rematch(s.pid);
+
+        return {
+            {"type", "respond_rematch"},
+            {"success", false},
+            {"error", "game_creation_failed"}
+        };
+    }
+
+    rematches.erase(it);
+
+    rooms.clear_join_requests(r.p1);
+    rooms.clear_join_requests(r.p2);
+
+    json message = {
+        {"type", "game_started"},
+        {"rid", nullptr},
+        {"gid", *new_gid}
+    };
+
+    send_to_player(r.p1, message);
+    send_to_player(r.p2, message);
+
+    broadcast_game_state(*new_gid);
+
+    return {
+        {"type", "respond_rematch"},
+        {"success", true},
+        {"gid", gid},
+        {"new_gid", *new_gid}
     };
 }
