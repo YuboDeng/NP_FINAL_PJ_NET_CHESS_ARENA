@@ -43,6 +43,8 @@ class application : public tcp_serv {
     json handle_join_room(const session &s, const json &request);
     json handle_leave_room(const session &s);
     json handle_get_room_state(const session &s);
+    json handle_change_room_mode(const session &s, const json &request);
+    json handle_spectate_player(const session &s, const json &request);
 
     // private room handler
     json handle_request_join_room(const session &s, const json &request);
@@ -96,7 +98,7 @@ class application : public tcp_serv {
     
     // cross manager handler 
     void try_start_room_game(roomid rid);
-    void settle_game(gameid gid);
+    void settle_game(gameid gid, std::optional<playerid> departing_player = std::nullopt);
     void fill_online_seats(roomid rid);
     void process_matchmaking();
 

@@ -210,6 +210,7 @@ json application::handle_authenticated(
     else if (type == "get_pending_requests") return handle_get_pending_requests(s);
     else if (type == "transfer_owner") return handle_transfer_owner(s, request);
     else if (type == "change_game_settings") return handle_change_game_settings(s, request);
+    else if (type == "change_room_mode") return handle_change_room_mode(s, request);
     else if (type == "assign_players") return handle_assign_players(s, request);
     else if (type == "take_seat") return handle_take_seat(s);
     else if (type == "leave_seat") return handle_leave_seat(s);
@@ -236,6 +237,7 @@ json application::handle_authenticated(
     else if (type == "request_post_game_analysis") return handle_request_post_game_analysis(s, request);
     else if (type == "cancel_post_game_analysis") return handle_cancel_post_game_analysis(s, request);
     else if (type == "cancel_assistance") return handle_cancel_assistance(s, request);
+    else if (type == "spectate_player") return handle_spectate_player(s, request);
     
     
     return {
@@ -383,6 +385,39 @@ json application::handle_join_room(const session &s, const json &request) {
 }
 
 json application::handle_leave_room(const session &s) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "leave_room"},
+            {"success", false},
+            {"error", "leave_room_failed"}
+        };
+    }
+
+    if (r->current_game.has_value() && r->players.count(s.pid)) {
+
+        gameid gid = *r->current_game;
+
+        if (!games.resign(gid, s.pid)) {
+            return {
+                {"type", "leave_room"},
+                {"success", false},
+                {"error", "leave_room_failed"}
+            };
+        }
+
+        settle_game(gid, s.pid);
+
+        if (games.get_game_snapshot(gid).has_value()) {
+            return {
+                {"type", "leave_room"},
+                {"success", false},
+                {"error", "leave_room_failed"}
+            };
+        }
+    }
+
     auto rid = rooms.leave_room(s.pid);
 
     if (!rid.has_value()) {
@@ -1016,7 +1051,30 @@ json application::handle_leave_seat(const session &s) {
 
     roomid rid = r->rid;
 
-    if (!rooms.leave_seat(s.pid)) {
+    if (r->current_game.has_value() &&
+        r->players.count(s.pid)) {
+
+        gameid gid = *r->current_game;
+
+        if (!games.resign(gid, s.pid)) {
+            return {
+                {"type", "leave_seat"},
+                {"success", false},
+                {"error", "leave_seat_failed"}
+            };
+        }
+
+        settle_game(gid, s.pid);
+
+        if (games.get_game_snapshot(gid).has_value()) {
+            return {
+                {"type", "leave_seat"},
+                {"success", false},
+                {"error", "leave_seat_failed"}
+            };
+        }
+    }
+    else if (!rooms.leave_seat(s.pid)) {
         return {
             {"type", "leave_seat"},
             {"success", false},
@@ -1674,7 +1732,10 @@ json application::handle_claim_draw(const session &s, const json &request) {
     };
 }
 
-void application::settle_game(gameid gid) {
+void application::settle_game(
+    gameid gid,
+    std::optional<playerid> departing_player
+) {
     auto snapshot = games.get_game_snapshot(gid);
 
     if (!snapshot || !snapshot->result.has_value()) return;
@@ -1696,7 +1757,7 @@ void application::settle_game(gameid gid) {
     if (!history) return;
 
     if (snapshot->rid.has_value()) {
-        if (!rooms.finish_game(*snapshot->rid, gid, winner, aborted)) {
+        if (!rooms.finish_game(*snapshot->rid, gid, winner, aborted, departing_player)) {
             std::cerr << "Room settlement failed: " << gid << '\n';
             return;
         }
@@ -1775,7 +1836,7 @@ void application::settle_game(gameid gid) {
         if (can_rematch(r)) rematches.emplace(gid, r);
     }
 
-    if (snapshot->rid.has_value()) {
+    if (snapshot->rid.has_value() && !departing_player) {
         roomid rid = *snapshot->rid;
     
         fill_online_seats(rid);
@@ -3255,4 +3316,143 @@ json application::handle_cancel_assistance(
         {"success", true},
         {"job_id", id}
     };
+}
+
+json application::handle_change_room_mode(const session &s, const json &request) {
+    const room *r = rooms.find_room_by_pid(s.pid);
+
+    if (r == nullptr) {
+        return {
+            {"type", "change_room_mode"},
+            {"success", false},
+            {"error", "not_in_room"}
+        };
+    }
+
+    roomid rid = r->rid;
+
+    if (!rooms.is_owner(s.pid, rid)) {
+        return {
+            {"type", "change_room_mode"},
+            {"success", false},
+            {"error", "not_room_owner"}
+        };
+    }
+
+    std::string mode_str = request.at("mode").get<std::string>();
+
+    room_mode mode;
+
+    if (mode_str == "casual") mode = room_mode::CASUAL;
+    else if (mode_str == "manual") mode = room_mode::MANUAL;
+    else if (mode_str == "arena") mode = room_mode::ARENA;
+    else if (mode_str == "rotation") mode = room_mode::ROTATION;
+    else {
+        return {
+            {"type", "change_room_mode"},
+            {"success", false},
+            {"error", "invalid_room_mode"}
+        };
+    }
+
+    if (!rooms.change_room_mode(rid, mode)) {
+        return {
+            {"type", "change_room_mode"},
+            {"success", false},
+            {"error", "change_room_mode_failed"}
+        };
+    }
+
+    broadcast_room_state(rid);
+
+    return {
+        {"type", "change_room_mode"},
+        {"success", true},
+        {"rid", rid}
+    };
+}
+
+json application::handle_spectate_player(const session &s, const json &request) {
+    if (!is_in_lobby(s.pid)) {
+        return {
+            {"type", "spectate_player"},
+            {"success", false},
+            {"error", "player_busy"}
+        };
+    }
+
+    const auto &pid_json = request.at("pid");
+
+    if (!pid_json.is_number_unsigned()) {
+        return {
+            {"type", "spectate_player"},
+            {"success", false},
+            {"error", "invalid_pid"}
+        };
+    }
+
+    playerid pid = pid_json.get<playerid>();
+
+    auto target = sessions.get_session_by_pid(pid);
+
+    if (!target || !target->cid.has_value()) {
+        return {
+            {"type", "spectate_player"},
+            {"success", false},
+            {"error", "player_not_online"}
+        };
+    }
+
+    auto gid = games.find_game_by_pid(pid);
+
+    if (!gid.has_value()) {
+        return {
+            {"type", "spectate_player"},
+            {"success", false},
+            {"error", "player_not_in_game"}
+        };
+    }
+
+    auto snapshot = games.get_game_snapshot(*gid);
+
+    if (!snapshot ||
+        snapshot->result.has_value() ||
+        !snapshot->rid.has_value()) {
+
+        return {
+            {"type", "spectate_player"},
+            {"success", false},
+            {"error", "game_not_spectatable"}
+        };
+    }
+
+    roomid rid = *snapshot->rid;
+
+    auto room_snapshot = rooms.get_room_snapshot(rid);
+
+    if (!room_snapshot || room_snapshot->current_game != *gid) {
+
+        return {
+            {"type", "spectate_player"},
+            {"success", false},
+            {"error", "game_not_spectatable"}
+        };
+    }
+
+    bool is_private = room_snapshot->info.is_private;
+
+    json join_request = {
+        {"rid", rid}
+    };
+
+    json response;
+
+    if (is_private) response = handle_request_join_room(s, join_request);
+    else response = handle_join_room(s, join_request);
+
+    response["type"] = "spectate_player";
+
+    if (response.at("success").get<bool>()) response["pending"] = is_private;
+
+    return response;
 }
