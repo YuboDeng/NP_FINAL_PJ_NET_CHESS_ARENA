@@ -20,6 +20,8 @@ struct session {
     std::optional<connid> cid;
     std::string username;
     std::optional<timestamp> disconnected_at = std::nullopt;
+    std::optional<std::string> resume_token = std::nullopt;
+    timestamp last_seen = std::chrono::steady_clock::now();
 };
 
 struct login_result {
@@ -48,6 +50,11 @@ public:
     
     // clean the remaining data (defer clean)
     static constexpr auto reconnect_timeout = std::chrono::seconds(60);
+    static constexpr auto heartbeat_timeout = std::chrono::seconds(30);
+    std::optional<std::string> enable_resume(connid cid);
+    std::optional<session> resume(connid cid, const std::string &token, std::string &error);
+    void touch(connid cid);
+    std::vector<connid> get_idle_connections() const;
     std::vector<session> get_expired_sessions() const;
     bool remove_session(playerid pid);
 

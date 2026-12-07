@@ -30,6 +30,7 @@ class application : public tcp_serv {
 
     // authenciation 
     json handle_guest_login(connid id, const json &request);
+    json handle_resume(connid id, const json &request);
     json handle_logout(const session &s);
     json handle_authenticated(
         const session &s,

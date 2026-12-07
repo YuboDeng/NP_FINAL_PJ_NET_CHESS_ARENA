@@ -14,6 +14,7 @@ void application::handle_msg(connid id, const std::string &msg) {
         std::string type = request.at("type").get<std::string>();
 
         if (type == "guest_login") response = handle_guest_login(id, request);
+        else if (type == "resume") response = handle_resume(id, request);
         else {
             // req authenciation
             auto s = sessions.get_session_by_cid(id);
@@ -26,7 +27,10 @@ void application::handle_msg(connid id, const std::string &msg) {
                 };
             }
 
-            else response = handle_authenticated(*s, type, request);
+            else {
+                response = handle_authenticated(*s, type, request);
+                if(response.value("type",std::string{})!="error") sessions.touch(id);
+            }
         }
     }
     catch (const json::exception &) {
@@ -42,9 +46,25 @@ void application::handle_msg(connid id, const std::string &msg) {
 
 
 void application::handle_disconnect(connid id) {
+    auto previous=sessions.get_session_by_cid(id);
     auto pid = sessions.disconnect(id);
 
     if (!pid.has_value()) return;
+
+    if(previous && previous->resume_token) {
+        for(auto it=assistance_jobs.begin();it!=assistance_jobs.end();) {
+            if(it->second.requester!=*pid) { ++it; continue; }
+            auto job=it->first;
+            it=assistance_jobs.erase(it);
+            stockfish.cancel_job(job);
+        }
+        for(auto it=post_game_jobs.begin();it!=post_game_jobs.end();) {
+            if(it->second.requester!=*pid) { ++it; continue; }
+            auto job=it->first;
+            it=post_game_jobs.erase(it);
+            stockfish.cancel_job(job);
+        }
+    }
 
     clear_rematch(*pid);
 
@@ -64,6 +84,11 @@ void application::handle_disconnect(connid id) {
 }
 
 void application::handle_tick() {
+    // Revoke the session binding immediately; deferred socket cleanup becomes a no-op.
+    for(connid cid:sessions.get_idle_connections()) {
+        request_disconnect(cid);
+        handle_disconnect(cid);
+    }
     stockfish.tick();
     
     process_daily_arena();
@@ -119,14 +144,23 @@ void application::handle_tick() {
 json application::handle_guest_login(connid id, const json &request) {
     std::string username = request.at("username").get<std::string>();
 
+    bool enable_resume=request.value("resume",false);
     auto pid = sessions.guest_login(id, username);
 
     if (pid.has_value()) {
-        return {
-            {"type", "guest_login"},
-            {"success", true},
-            {"pid", pid.value()}
-        };
+        json response={{"type","guest_login"},{"success",true},{"pid",*pid}};
+        if(enable_resume) {
+            auto token=sessions.enable_resume(id);
+            if(!token) {
+                sessions.remove_session(*pid);
+                return {{"type","guest_login"},{"success",false},{"error","token_unavailable"}};
+            }
+            response["resume_token"]=*token;
+            response["heartbeat_seconds"]=10;
+            response["idle_seconds"]=30;
+            response["resume_seconds"]=60;
+        }
+        return response;
     }
     else {
         return {
@@ -192,12 +226,62 @@ void application::broadcast_room(roomid rid, const json &message) {
     for (playerid pid : snapshot->members) send_to_player(pid, message);
 }
 
+json application::handle_resume(connid cid,const json &request) {
+    const auto token=request.at("token").get<std::string>();
+    std::string error;
+    auto session=sessions.resume(cid,token,error);
+    if(!session) return {{"type","resume"},{"success",false},{"error",error}};
+    auto r=rooms.find_room_by_pid(session->pid);
+    if(r) {
+        roomid rid=r->rid;
+        fill_online_seats(rid);
+        broadcast_room_state(rid);
+        try_start_room_game(rid);
+    }
+    json response={
+        {"type","resume"},{"success",true},{"pid",session->pid},
+        {"resume_token",*session->resume_token},{"heartbeat_seconds",10},
+        {"idle_seconds",30},{"resume_seconds",60},
+        {"room",nullptr},{"game",nullptr},{"history",json::array()},
+        {"history_revision",nullptr},{"pending_requests",json::array()},{"queued",false}
+    };
+    std::optional<gameid> gid=games.find_game_by_pid(session->pid);
+    r=rooms.find_room_by_pid(session->pid);
+    if(r) {
+        auto snap=rooms.get_room_snapshot(r->rid);
+        if(snap) {
+            response["room"]=serialize_room_state(*snap);
+            if(!gid) gid=snap->current_game;
+        }
+        if(rooms.is_owner(session->pid,r->rid)) {
+            auto pending=handle_get_pending_requests(*session);
+            if(pending.value("success",false)) response["pending_requests"]=pending.at("requests");
+        }
+    }
+    if(gid) {
+        auto snap=games.get_game_snapshot(*gid);
+        auto history=games.get_game_history(*gid);
+        if(snap && history && can_access_game(session->pid,*snap)) {
+            response["game"]=serialize_game_state(*snap);
+            response["history_revision"]=snap->revision;
+            for(const auto &record:*history)
+                response["history"].push_back({
+                    {"uci",chess::uci::moveToUci(record.move)},
+                    {"white_time",record.white_time.count()},
+                    {"black_time",record.black_time.count()}
+                });
+        }
+    }
+    return response;
+}
+
 json application::handle_authenticated(
     const session &s,
     const std::string &type,
     const json &request
 ) {
-    if (type == "logout") return handle_logout(s);
+    if (type == "ping") return {{"type","ping"},{"success",true}};
+    else if (type == "logout") return handle_logout(s);
     else if (type == "create_room") return handle_create_room(s, request);
     else if (type == "list_rooms") return handle_list_rooms();
     else if (type == "join_room") return handle_join_room(s, request);
