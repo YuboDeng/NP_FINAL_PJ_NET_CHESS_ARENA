@@ -37,14 +37,14 @@ enum class search_purpose {
 using jobid = std::uint64_t;
 
 struct search_job {
-    jobid id;
+    jobid id = 0;
 
-    std::uint64_t gid;
-    std::uint64_t revision;
+    std::uint64_t gid = 0;
+    std::uint64_t revision = 0;
 
     std::optional<std::uint64_t> requester;
 
-    search_purpose purpose;
+    search_purpose purpose = search_purpose::AI_MOVE;
 
     std::vector<std::string> moves;
 
@@ -231,6 +231,8 @@ public:
 
     stockfish_manager(std::size_t pool_size = 2);
     ~stockfish_manager();
+    stockfish_manager(const stockfish_manager &) = delete;
+    stockfish_manager &operator=(const stockfish_manager &) = delete;
 
     void prepare_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) const;
 
