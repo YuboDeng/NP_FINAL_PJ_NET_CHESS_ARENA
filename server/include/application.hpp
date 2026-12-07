@@ -7,6 +7,7 @@
 #include "game.hpp"
 #include "matchmaking.hpp"
 #include "rating.hpp"
+#include "stockfish.hpp"
 
 struct rematch_state {
     playerid p1;
@@ -23,6 +24,7 @@ class application : public tcp_serv {
     game_manager games;
     matchmaking_manager matchmaking;
     rating_manager ratings;
+    stockfish_manager stockfish;
 
     std::unordered_map<gameid, rematch_state> rematches;
 
@@ -123,6 +125,10 @@ protected:
     void handle_msg(connid id, const std::string &msg) override;
     void handle_disconnect(connid id) override;
     void handle_tick() override;
+
+    // stockfish hook
+    void prepare_extra_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) override;
+    void process_extra_events(const fd_set &rset, const fd_set &wset) override;
 
 public:
     application(std::uint16_t port);

@@ -9,11 +9,12 @@
 #include <fcntl.h>
 #include <strings.h>
 #include <sys/select.h>
+#include <stdexcept>
 
 using SA = sockaddr;
 
 tcp_serv::tcp_serv(std::uint16_t port) {
-    if ((listenfd = socket(AF_INET, SOCK_STREAM, 0)) == -1)
+    if ((listenfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) == -1)
         throw std::system_error(
             errno, std::generic_category(), "socket"
         );
@@ -53,26 +54,8 @@ tcp_serv::tcp_serv(std::uint16_t port) {
         );
     }
 
-    int flags;
-
-    if ((flags = fcntl(listenfd, F_GETFL, 0)) == -1) {
-        int err = errno;
-        close(listenfd);
-
-        throw std::system_error(
-            err, std::generic_category(), "fcntl F_GETFL"
-        );
-    }
-
-    if (fcntl(listenfd, F_SETFL, flags | O_NONBLOCK) == -1) {
-        int err = errno;
-        close(listenfd);
-
-        throw std::system_error(
-            err, std::generic_category(), "fcntl F_SETFL"
-        );
-    }
 }
+
 
 tcp_serv::~tcp_serv() {
     for (auto &[id, conn] : connections) close(conn.connfd);
@@ -103,6 +86,8 @@ void tcp_serv::run() {
             if (conn.connfd >= maxfdp1) maxfdp1 = conn.connfd + 1;
         }
 
+        prepare_extra_fdsets(rset, wset, maxfdp1);
+
         timeval timeout{1, 0};
 
         if ((n = select(maxfdp1, &rset, &wset, nullptr, &timeout)) < 0) {
@@ -113,6 +98,8 @@ void tcp_serv::run() {
                 errno, std::generic_category(), "select"
             );
         }
+
+        if (n > 0) process_extra_events(rset, wset);
 
         handle_tick();
 

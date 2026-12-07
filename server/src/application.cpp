@@ -3,7 +3,7 @@
 #include <ctime>
 #include <chrono>
 
-application::application(std::uint16_t port) : tcp_serv(port) {}
+application::application(std::uint16_t port) : tcp_serv(port), stockfish(2) {}
 
 
 void application::handle_msg(connid id, const std::string &msg) {
@@ -150,6 +150,8 @@ json application::handle_logout(const session &s) {
         };
     }
 
+    clear_rematch(s.pid);
+
     rooms.clear_join_requests(s.pid);
 
     return {
@@ -287,6 +289,8 @@ json application::handle_create_room(const session &s, const json &request) {
         };
     }
 
+    clear_rematch(s.pid);
+
     broadcast_room_state(*rid);
     
     return {
@@ -348,6 +352,8 @@ json application::handle_join_room(const session &s, const json &request) {
             {"error", "join_room_failed"}
         };
     }
+
+    clear_rematch(s.pid);
 
     broadcast_room(rid, {
         {"type", "player_joined"},
@@ -621,6 +627,8 @@ json application::handle_approve_join_request(const session &s, const json &requ
         };
     }
 
+    clear_rematch(pid);
+    
     send_to_player(pid, {
         {"type", "join_request_approved"},
         {"rid", rid}
@@ -1842,6 +1850,8 @@ json application::handle_join_matchmaking(const session &s, const json &request)
         };
     }
 
+    clear_rematch(s.pid);
+
     rooms.clear_join_requests(s.pid);
 
     return {
@@ -2233,4 +2243,12 @@ json application::handle_respond_rematch(const session &s, const json &request) 
         {"gid", gid},
         {"new_gid", *new_gid}
     };
+}
+
+void application::prepare_extra_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) {
+    stockfish.prepare_fdsets(rset, wset, maxfdp1);
+}
+
+void application::process_extra_events(const fd_set &rset, const fd_set &wset) {
+    stockfish.process_events(rset, wset);
 }

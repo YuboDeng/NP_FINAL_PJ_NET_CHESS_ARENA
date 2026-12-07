@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <sys/select.h>
 
 using connid = uint64_t;
 
@@ -38,6 +39,11 @@ protected:
     virtual void handle_tick() = 0;
 
     bool request_disconnect(connid id);
+
+    // virtual hook overrided in appcation 
+    // making the serv does not depends on the app stockfish 
+    virtual void prepare_extra_fdsets(fd_set &, fd_set &, int &) {}
+    virtual void process_extra_events(const fd_set &, const fd_set &) {}
 
 public:
     tcp_serv(std::uint16_t port);
