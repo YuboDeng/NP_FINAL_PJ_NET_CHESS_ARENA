@@ -231,9 +231,11 @@ json application::handle_authenticated(
     else if (type == "request_rematch") return handle_request_rematch(s, request);
     else if (type == "respond_rematch") return handle_respond_rematch(s, request);
     else if (type == "request_hint") return handle_request_hint(s, request);
+    else if (type == "create_training_game") return handle_create_training_game(s, request);
     else if (type == "request_evaluation") return handle_request_evaluation(s, request);
     else if (type == "request_post_game_analysis") return handle_request_post_game_analysis(s, request);
     else if (type == "cancel_post_game_analysis") return handle_cancel_post_game_analysis(s, request);
+    else if (type == "cancel_assistance") return handle_cancel_assistance(s, request);
     
     
     return {
@@ -2521,8 +2523,7 @@ json application::submit_assistance_job(
     for (const auto &[id, state] : assistance_jobs) {
         if (state.gid == gid &&
             state.revision == revision &&
-            state.requester == s.pid &&
-            state.purpose == purpose) {
+            state.requester == s.pid) {
 
             return {
                 {"type", type},
@@ -2708,6 +2709,15 @@ void application::handle_assistance_result(const search_result &result) {
         {"success", false},
         {"status", search_status_to_string(result.status)}
     };
+
+    if (state.cancel_requested) {
+        message["status"] = "cancelled";
+        message["error"] = "assistance_cancelled";
+    
+        send_to_player(state.requester, message);
+    
+        return;
+    }
 
     if (result.status != search_status::SUCCESS) {
 
@@ -3094,6 +3104,154 @@ json application::handle_cancel_post_game_analysis(
 
     return {
         {"type", "cancel_post_game_analysis"},
+        {"success", true},
+        {"job_id", id}
+    };
+}
+
+json application::handle_create_training_game(
+    const session &s,
+    const json &request
+) {
+    if (!is_in_lobby(s.pid)) {
+        return {
+            {"type", "create_training_game"},
+            {"success", false},
+            {"error", "player_busy"}
+        };
+    }
+
+    std::string mode_str = request.at("mode").get<std::string>();
+
+    training_mode mode;
+
+    if (mode_str == "challenge") mode = training_mode::CHALLENGE;
+    else if (mode_str == "assisted") mode = training_mode::ASSISTED;
+    else {
+        return {
+            {"type", "create_training_game"},
+            {"success", false},
+            {"error", "invalid_training_mode"}
+        };
+    }
+
+    std::string color_str = request.at("color").get<std::string>();
+
+    color_preference color;
+
+    if (color_str == "white") color = color_preference::WHITE;
+    else if (color_str == "black") color = color_preference::BLACK;
+    else if (color_str == "random") color = color_preference::RANDOM;
+    else {
+        return {
+            {"type", "create_training_game"},
+            {"success", false},
+            {"error", "invalid_color"}
+        };
+    }
+
+    const auto &minutes_json = request.at("minutes");
+
+    if (!minutes_json.is_number_integer() ||
+        (minutes_json != 0 &&
+         minutes_json != 1 &&
+         minutes_json != 3 &&
+         minutes_json != 5 &&
+         minutes_json != 10)) {
+
+        return {
+            {"type", "create_training_game"},
+            {"success", false},
+            {"error", "invalid_minutes"}
+        };
+    }
+
+    const auto &difficulty_json = request.at("difficulty");
+
+    if (!difficulty_json.is_number_integer() || difficulty_json.get<std::uint64_t>() > 20) {
+
+        return {
+            {"type", "create_training_game"},
+            {"success", false},
+            {"error", "invalid_difficulty"}
+        };
+    }
+
+    int minutes = minutes_json.get<int>();
+    int difficulty = difficulty_json.get<int>();
+
+
+    auto gid = games.create_training_game(
+        s.pid,
+        color,
+        minutes,
+        training_settings{mode, difficulty}
+    );
+
+    if (!gid.has_value()) {
+        return {
+            {"type", "create_training_game"},
+            {"success", false},
+            {"error", "create_training_game_failed"}
+        };
+    }
+
+
+    clear_rematch(s.pid);
+    rooms.clear_join_requests(s.pid);
+
+    send_to_player(s.pid, {
+        {"type", "game_started"},
+        {"rid", nullptr},
+        {"gid", *gid}
+    });
+
+    broadcast_game_state(*gid);
+
+    try_submit_ai_move(*gid);
+
+    return {
+        {"type", "create_training_game"},
+        {"success", true},
+        {"gid", *gid}
+    };
+}
+
+json application::handle_cancel_assistance(
+    const session &s,
+    const json &request
+) {
+    const auto &id_json = request.at("job_id");
+
+    if (!id_json.is_number_unsigned()) {
+        return {
+            {"type", "cancel_assistance"},
+            {"success", false},
+            {"error", "invalid_job_id"}
+        };
+    }
+
+    jobid id = id_json.get<jobid>();
+
+    auto it = assistance_jobs.find(id);
+
+    if (it == assistance_jobs.end() || it->second.requester != s.pid) {
+
+        return {
+            {"type", "cancel_assistance"},
+            {"success", false},
+            {"error", "assistance_not_accessible"}
+        };
+    }
+
+    if (!it->second.cancel_requested) {
+        it->second.cancel_requested = true;
+
+        stockfish.cancel_job(id);
+    }
+
+    return {
+        {"type", "cancel_assistance"},
         {"success", true},
         {"job_id", id}
     };

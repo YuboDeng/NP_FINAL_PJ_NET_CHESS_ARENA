@@ -232,6 +232,11 @@ public:
     stockfish_manager(std::size_t pool_size = 2);
     ~stockfish_manager();
 
+    stockfish_manager(const stockfish_manager &) = delete;
+    stockfish_manager &operator=(const stockfish_manager &) = delete;
+    stockfish_manager(stockfish_manager &&) = delete;
+    stockfish_manager &operator= (stockfish_manager &&) = delete;
+
     void prepare_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) const;
 
     void process_events(const fd_set &rset, const fd_set &wset);

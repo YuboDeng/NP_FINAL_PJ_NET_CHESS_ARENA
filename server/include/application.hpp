@@ -87,19 +87,13 @@ class application : public tcp_serv {
     json handle_request_hint(const session &s, const json &request);
     json handle_request_evaluation(const session &s, const json &request);
     json submit_assistance_job(const session &s, const json &request, search_purpose purpose);
-    
+    json handle_create_training_game(const session &s, const json &request);
+    json handle_cancel_assistance(const session &s, const json &request);
+   
     // post game handlers
-    json handle_request_post_game_analysis(
-        const session &s,
-        const json &request
-    );
+    json handle_request_post_game_analysis(const session &s, const json &request);
+    json handle_cancel_post_game_analysis(const session &s, const json &request);
     
-    json handle_cancel_post_game_analysis(
-        const session &s,
-        const json &request
-    );
-    
-
     // cross manager handler 
     void try_start_room_game(roomid rid);
     void settle_game(gameid gid);
@@ -166,18 +160,7 @@ class application : public tcp_serv {
     void cancel_ai_job(gameid gid);
 
     void fail_ai_game(gameid gid, const std::string &error);
-
-    // stockfish result processing
-
-    void process_stockfish_results();
-
-    void handle_ai_move_result(const search_result &result);
-
-    void handle_assistance_result(const search_result &result);
-
-    void handle_post_game_analysis_result(const search_result &result);
         
-    std::unordered_map<gameid, ai_job_state> ai_jobs;
 
     // assistance job tracking
 
@@ -186,6 +169,8 @@ class application : public tcp_serv {
         playerid requester;
         std::uint64_t revision;
         search_purpose purpose;
+
+        bool cancel_requested = false;
     };
 
     std::unordered_map<jobid, assistance_job_state> assistance_jobs;

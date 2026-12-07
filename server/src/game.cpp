@@ -54,6 +54,14 @@ std::optional<gameid> game_manager::create_training_game(
     int minutes,
     const training_settings &training_setting
 ) {
+    if (training_setting.difficulty < 0 ||
+        training_setting.difficulty > 20)
+        return std::nullopt;
+    
+    if (training_setting.mode != training_mode::CHALLENGE &&
+        training_setting.mode != training_mode::ASSISTED)
+        return std::nullopt;
+
     if (minutes != 0 && minutes != 1 &&
         minutes != 3 && minutes != 5 &&
         minutes != 10)

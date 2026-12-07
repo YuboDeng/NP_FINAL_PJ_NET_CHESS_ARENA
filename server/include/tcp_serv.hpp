@@ -47,7 +47,12 @@ protected:
 
 public:
     tcp_serv(std::uint16_t port);
-    ~tcp_serv();
+    virtual ~tcp_serv();
+
+    tcp_serv(const tcp_serv &) = delete;
+    tcp_serv &operator=(const tcp_serv &) = delete;
+    tcp_serv(tcp_serv &&) = delete;
+    tcp_serv &operator=(tcp_serv &&) = delete;
 
     void run();
 };

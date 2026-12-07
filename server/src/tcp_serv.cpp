@@ -19,6 +19,14 @@ tcp_serv::tcp_serv(std::uint16_t port) {
             errno, std::generic_category(), "socket"
         );
 
+    if (listenfd >= FD_SETSIZE) {
+        close(listenfd);
+        
+        throw std::runtime_error(
+            "Listener exceeds FD_SETSIZE"
+        );
+    }    
+
     int opt = 1;
 
     if (setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
@@ -176,6 +184,11 @@ void tcp_serv::accept_connections() {
         );
     }
 
+    if (connfd >= FD_SETSIZE) {
+        close(connfd);
+        return;
+    }
+    
     int flags;
 
     if ((flags = fcntl(connfd, F_GETFL, 0)) == -1) {
@@ -226,6 +239,10 @@ bool tcp_serv::handle_readable(connection &conn) {
 
     if (n > 0) {
         conn.rx_buffer.append(buf, n);
+        
+        // limit size of buf
+        if (conn.rx_buffer.size() > 1024 * 1024) return false;
+        
         process_buf(conn);
 
         return true;
@@ -283,6 +300,15 @@ bool tcp_serv::prepare_msg(connid id, const std::string &msg) {
     connection &conn = it->second;
 
     if (conn.closing) return false;
+
+    constexpr std::size_t max_tx_bytes = 4 * 1024 * 1024;
+
+    if (msg.size() > max_tx_bytes - conn.tx_buffer.size()) {
+
+        conn.closing = true;
+
+        return false;
+    }
 
     conn.tx_buffer.append(msg);
 

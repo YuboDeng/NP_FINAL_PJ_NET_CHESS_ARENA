@@ -39,7 +39,8 @@ bool stockfish_manager::start_engine(engine_instance &engine) {
 
     // ensure pipe fd do not overlap stdin/out/err
     if (to_engine[0] <= STDERR_FILENO || to_engine[1] <= STDERR_FILENO || 
-        from_engine[0] <= STDERR_FILENO || from_engine[1] <= STDERR_FILENO) {
+        from_engine[0] <= STDERR_FILENO || from_engine[1] <= STDERR_FILENO ||
+        to_engine[1] >= FD_SETSIZE || from_engine[0] >= FD_SETSIZE) {
         cleanup();
         return false;
     }
@@ -226,6 +227,12 @@ bool stockfish_manager::handle_writable(engine_instance &engine) {
 
     if (n > 0) {
         engine.tx_buffer.erase(0, n);
+    
+        if (engine.state == engine_state::IDLE && engine.tx_buffer.empty()) {
+    
+            engine.state_deadline = {};
+        }
+    
         return true;
     }
     else if (n == 0) return false;
@@ -246,9 +253,11 @@ bool stockfish_manager::handle_readable(engine_instance &engine) {
 
     if (n > 0) {
         engine.rx_buffer.append(buf, n);
-
+    
+        if (engine.rx_buffer.size() > 1024 * 1024) return false;
+    
         process_buffer(engine);
-
+    
         return true;
     }
     else if (n == 0) return false;
@@ -280,7 +289,10 @@ void stockfish_manager::process_buffer(engine_instance &engine) {
     }
 }
 
-void stockfish_manager::handle_uci_line(engine_instance &engine, const std::string &line) {
+void stockfish_manager::handle_uci_line(
+    engine_instance &engine,
+    const std::string &line
+) {
     if (engine.state == engine_state::WAIT_UCIOK) {
         if (line != "uciok") return;
 
@@ -295,56 +307,6 @@ void stockfish_manager::handle_uci_line(engine_instance &engine, const std::stri
 
         engine.state_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 
-        if (engine.state == engine_state::PREPARING) {
-            if (line != "readyok") return;
-        
-            if (engine.cancel_requested) finish_cancelled_search(engine);
-            else begin_search(engine);
-        
-            return;
-        }
-
-        return;
-    }
-
-    if (engine.state == engine_state::SEARCHING) {
-
-        std::istringstream iss(line);
-        std::string type;
-    
-        if (!(iss >> type)) return;
-    
-        if (type == "info") {
-            auto info = parse_info(line);
-    
-            if (info.has_value()) engine.latest_info = std::move(info);
-    
-            return;
-        }
-    
-        if (type == "bestmove") {
-            finish_search(engine, line);
-            return;
-        }
-    }
-
-    if (engine.state == engine_state::STOPPING) {
-        std::istringstream iss(line);
-        std::string type;
-    
-        if (!(iss >> type)) return;
-    
-        if (type == "bestmove") {
-            std::optional<std::string> bestmove;
-            std::optional<std::string> ponder;
-    
-            bool valid = parse_bestmove(line, bestmove, ponder);
-    
-            finish_cancelled_search(engine);
-    
-            if (!valid) terminate_engine(engine);
-        }
-    
         return;
     }
 
@@ -352,8 +314,58 @@ void stockfish_manager::handle_uci_line(engine_instance &engine, const std::stri
         if (line != "readyok") return;
 
         engine.state = engine_state::IDLE;
-
         engine.state_deadline = {};
+
+        return;
+    }
+
+    if (engine.state == engine_state::PREPARING) {
+        if (line != "readyok") return;
+
+        if (engine.cancel_requested) finish_cancelled_search(engine);
+        else begin_search(engine);
+
+        return;
+    }
+
+    if (engine.state == engine_state::SEARCHING) {
+        std::istringstream iss(line);
+        std::string type;
+
+        if (!(iss >> type)) return;
+
+        if (type == "info") {
+            auto info = parse_info(line);
+
+            if (info.has_value()) engine.latest_info = std::move(info);
+
+            return;
+        }
+
+        if (type == "bestmove") {
+            finish_search(engine, line);
+            return;
+        }
+
+        return;
+    }
+
+    if (engine.state == engine_state::STOPPING) {
+        std::istringstream iss(line);
+        std::string type;
+
+        if (!(iss >> type)) return;
+
+        if (type == "bestmove") {
+            std::optional<std::string> bestmove;
+            std::optional<std::string> ponder;
+
+            bool valid = parse_bestmove(line, bestmove, ponder);
+
+            finish_cancelled_search(engine);
+
+            if (!valid) terminate_engine(engine);
+        }
 
         return;
     }
@@ -425,6 +437,8 @@ void stockfish_manager::tick() {
     }
 
     restart_dead_engines();
+
+    schedule_jobs();
 }
 
 void stockfish_manager::restart_dead_engines() {
@@ -465,6 +479,7 @@ bool stockfish_manager::start_search(engine_instance &engine, const search_job &
 
     engine.active_job = job;
     engine.latest_info.reset();
+    engine.cancel_requested = false;
 
     int skill_level = 20;
 
@@ -807,8 +822,11 @@ void stockfish_manager::finish_cancelled_search(engine_instance &engine) {
 
     engine.cancel_requested = false;
 
-    engine.state_deadline = {};
     engine.state = engine_state::IDLE;
+
+    engine.state_deadline = engine.tx_buffer.empty()? 
+        std::chrono::steady_clock::time_point{} : 
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
 }
 
 void stockfish_manager::fail_active_job(
@@ -862,7 +880,7 @@ std::optional<jobid> stockfish_manager::submit_job(search_job job) {
 
     job.id = id;
 
-    pending_jobs.emplace_back({
+    pending_jobs.emplace_back(pending_job{
         std::move(job),
         std::chrono::steady_clock::now() + queue_timeout
     });
