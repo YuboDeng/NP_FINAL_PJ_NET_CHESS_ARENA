@@ -8,6 +8,11 @@
 #include "matchmaking.hpp"
 #include "rating.hpp"
 #include "stockfish.hpp"
+#include <unordered_map>
+#include <deque>
+#include <vector>
+#include <cstddef>
+#include <cstdint>
 
 struct rematch_state {
     playerid p1;
@@ -84,6 +89,7 @@ class application : public tcp_serv {
     json handle_respond_rematch(const session &s, const json &request);
 
     // stockfish handlers
+    json handle_create_training_game(const session &s, const json &request);
     json handle_request_hint(const session &s, const json &request);
     json handle_request_evaluation(const session &s, const json &request);
     json submit_assistance_job(const session &s, const json &request, search_purpose purpose);
@@ -167,17 +173,6 @@ class application : public tcp_serv {
 
     void fail_ai_game(gameid gid, const std::string &error);
 
-    // stockfish result processing
-
-    void process_stockfish_results();
-
-    void handle_ai_move_result(const search_result &result);
-
-    void handle_assistance_result(const search_result &result);
-
-    void handle_post_game_analysis_result(const search_result &result);
-        
-    std::unordered_map<gameid, ai_job_state> ai_jobs;
 
     // assistance job tracking
 
@@ -186,11 +181,13 @@ class application : public tcp_serv {
         playerid requester;
         std::uint64_t revision;
         search_purpose purpose;
+        bool cancel_requested = false;
     };
 
     std::unordered_map<jobid, assistance_job_state> assistance_jobs;
 
     void cancel_assistance_jobs(gameid gid);
+    json handle_cancel_assistance(const session &s, const json &request);
 
     // in mem storage(waiting for db to fin)
     struct completed_game {
