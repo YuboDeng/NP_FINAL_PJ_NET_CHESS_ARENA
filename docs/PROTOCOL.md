@@ -2,7 +2,7 @@
 
 > 目的：說明 Client 如何透過 TCP 與 Server 交換訊息、追蹤狀態與處理非同步事件。本文不是 JSON library、棋規或 Stockfish UCI API 的重複說明。
 >
-> 適用版本：Server commit [`3f35d7b`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/3f35d7bb8520599e2c300e102b85c883d1bc5f47)（Finalize server implementation and integration testing）。已核對遠端原始碼與 Fix 1–7；開發者本機整合測試紀錄為 111 cases，104 PASS / 7 SKIP。本文為交接審閱版，尚未提交 repository。
+> 適用版本：前一個已驗收 Server commit [`3f35d7b`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/3f35d7bb8520599e2c300e102b85c883d1bc5f47)（111 cases，104 PASS / 7 SKIP）。本輪新增 Room/Game 功能依上傳的 Application 程式、本輪設計及開發者本機測試 log 更新：121 tests，114 PASS / 0 FAIL / 7 SKIP。新版 commit 尚未核對。
 
 ## 1. Transport 與訊息分類
 
@@ -59,7 +59,7 @@ stateDiagram-v2
     Disconnected --> Connected: TCP connect
     Connected --> Lobby: guest_login ACK
     Lobby --> Connected: logout ACK
-    Lobby --> Room: create/join/approval + room_state
+    Lobby --> Room: create/join/spectate/approval + room_state
     Room --> Lobby: leave_room ACK
     Lobby --> Matchmaking: join_matchmaking ACK
     Matchmaking --> Lobby: leave_matchmaking / matchmaking_failed
@@ -67,7 +67,7 @@ stateDiagram-v2
     Lobby --> Training: game_started + game_state (training)
     Room --> RoomGame: game_started / current_game != null
     RoomGame --> Room: final game + room_state
-    RoomGame --> Lobby: spectator leave_room ACK
+    RoomGame --> Lobby: leave_room ACK (player or spectator)
     DirectGame --> Lobby: game_finished
     Training --> Lobby: game_finished
     Lobby --> DirectGame: accepted rematch
@@ -165,14 +165,27 @@ sequenceDiagram
 
 | 操作 | 誰能操作 | 成功後 |
 |---|---|---|
-| `change_game_settings` | Owner，依 room mode / game 狀態 | 全房 `room_state` → Requester ACK |
+| `change_game_settings` | Owner，無 active game 且非 Arena | 全房 `room_state` → Requester ACK |
+| `change_room_mode` | Owner，無 active game，非 Arena，且目標模式不同 | 全房 `room_state` → Requester ACK |
 | `assign_players` | Manual room owner | 同上 |
-| `take_seat` / `leave_seat` | 依模式與座位狀態 | 同上 |
+| `take_seat` / `leave_seat` | 依模式與座位狀態 | 同上；對弈中的 `leave_seat` 先結算，見 §5.6 |
 | `join_queue` / `leave_queue` | Arena / Rotation，依 queue 狀態 | 同上 |
 | `set_ready` | 有座位的玩家 | 全房 `room_state`；若滿足開局條件，見 §5.1 |
 | `room_chat` | 房間成員 | 全房（含發送者）`chat_message` → 發送者 ACK |
 
 Casual：玩家自行入座；Manual：Owner 指派玩家；Arena / Rotation：使用 waiting queue，由 Server 填補座位。最多兩個座位，觀戰者不需要入座。房間時間控制為 1/3/5/10 分鐘。聊天室 1–1024 UTF-8 bytes；JSON 字串可含 escaped newline。UI 以 `chat_message` 顯示一次，不要在 ACK 再新增同一則訊息。
+
+### 4.5 切換房間模式（change_room_mode）
+
+```json
+{"type":"change_room_mode","mode":"arena"}
+```
+
+成功 ACK：`{"type":"change_room_mode","success":true,"rid":3}`。
+
+Casual、Manual、Rotation 可互相切換，皆可切入 Arena；Arena 不可切出，亦不可修改 Game Settings。只有房主可切換，且不可有 active game。相同模式不接受。切換時保留成員、房主、房名、隱私設定、pending join requests 與 Game Settings；清空 seats、Ready 與 waiting queue，進入 Arena 時初始化 arena statistics。全房先收到新的 `room_state`，Requester 最後收到 ACK；不會另外發送 mode-changed Event。
+
+失敗原因：`not_in_room`、`not_room_owner`、`invalid_room_mode`、`change_room_mode_failed`（包括 Arena、相同模式或進行中棋局）。缺少必填欄位／錯誤型別依 §10.1 處理。GUI 在 Arena 應停用模式切換及設定修改，並在切入 Arena 前提醒不可逆。
 
 ## 5. Message Flow：PvP、觀戰及結算
 
@@ -249,6 +262,20 @@ S -> Room: subsequent move_made / game_state / game_finished
 
 中途加入不保證 Server 主動補送完整棋局或先前的每步 Event。從 `current_game` 取 gid 後 query；若兩次 query 之間有人走棋，history 與 snapshot 可能不同 revision，需重新協調（§8）。觀戰者可以查閱房間內的 active game，但不能代替玩家走棋、投降、和棋或要求玩家專屬的分析。
 
+#### 指定玩家觀戰（spectate_player）
+
+```json
+{"type":"spectate_player","pid":12}
+```
+
+Requester 必須在 lobby，`pid` 是已知的目標 runtime player ID。目標必須在線，且正在進行房間棋局；不支援 Direct Matchmaking、AI Training 或全域玩家搜尋。Server 將 pid 解析為 gid / rid，重用公開加入或私人申請流程。
+
+公開房間：`player_joined` → `room_state` → Requester ACK `{"type":"spectate_player","success":true,"rid":3,"pending":false}`。Client 依 `current_game` 取得 gid，再按本節的 snapshot/history 流程同步。
+
+私人房間：房主收到 `join_request`；Requester 收到 `{"type":"spectate_player","success":true,"rid":3,"pending":true}`。此時仍在 lobby，不能取得棋局／聊天資料；須待 §4.3 批准，批准後重新查看 `current_game`（原棋局可能已結束）。
+
+失敗原因包括 `player_busy`、`invalid_pid`、`player_not_online`、`player_not_in_game`、`game_not_spectatable`，以及原 join handler 的錯誤；ACK type 仍為 `spectate_player`。私人房間流程會揭露目標所在 rid，但不繞過審核。
+
 ### 5.4 和棋、投降、棋鐘到期與 Game Settlement
 
 - `offer_draw` 成功：`game_state(draw_offer=offering_pid)` → ACK。對手 `respond_draw(accept=false)`：`game_state(draw_offer=null)` → ACK；正常走棋亦可能清掉 offer。
@@ -273,13 +300,26 @@ sequenceDiagram
     S-->>A: ACK(terminal request)
 ```
 
+`result.outcome` 與 `result.reason` 獨立。若未超時方或認輸者的對手依子力判定確定無法將死，則 outcome 為 `draw`，reason 仍為 `timeout` 或 `resignation`。雙方子力皆確定不足時自動以 `insufficient_material` 結算。此為保守子力判定，非完整 dead-position solver；Client 不自行推算結果。斷線判負政策本輪不變。
+
 若由 `make_move` 造成終局，先送 `move_made` 再進入上述結算；若為自動 timeout、AI failure 等無 Request 的情況，沒有對應 ACK。`game_finished` 已包含最後的 snapshot、完整 history、ply 與 rating（可能為 null）。必須保存此 Event 的資料，因為 Server 隨即移除 active game，之後的 `get_game_state` / `get_game_history` 可能失敗。Final `game_state` 不應讓 Client 提前離開接收流程而漏掉 `game_finished`。
 
 ### 5.5 Arena / Rotation 的下一場
 
-結算仍使用 §5.4 的訊息順序；Client 以最後 `room_state` 重新繪製 seats/ready/queue，不自行移動玩家。Arena 正常有勝者時保留勝者並更新 streak；Rotation 正常結算會將原玩家排回 queue，重新填補在線座位。Draw/aborted 與有勝者時的行為不同，不應硬套 winner-stays。結算後 ready 重設，再依正常 Ready 流程開始下一局。
+一般結算使用 §5.4 的訊息順序；主動離房／離座見 §5.6。Client 以最後 `room_state` 重新繪製 seats/ready/queue，不自行移動玩家。Arena 正常有勝者時保留勝者並更新 streak；Rotation 正常結算會將原玩家排回 queue，重新填補在線座位。Draw/aborted 與有勝者時的行為不同，不應硬套 winner-stays。結算後 ready 重設，再依正常 Ready 流程開始下一局。
 
 台灣時間每日結算由 Server 主動廣播 `daily_arena_result`，之後推送更新的 `room_state`；不需要 Client request。每日 streak 與歷史記錄是不同概念。使用 Server 的日期與結果，不由 Client 本地午夜自行清除資料。
+
+### 5.6 對弈中主動離房／離座
+
+`leave_room` 與 `leave_seat` 不需新增欄位。若 Requester 是正在對弈的參賽者，Server 先執行認輸結算（已超時則沿用 timeout 判定；子力不足可能判和），移除其座位且不讓其重回 Rotation queue，再完成離房或離座、補位及最終廣播。GUI 應提示離房／離座可能結束棋局並要求使用者確認。
+
+| 操作 | Requester 收到 | 其他房間成員收到 |
+|---|---|---|
+| Active `leave_room` | final `game_state` → `game_finished` → ACK | final `game_state` → `game_finished` → `player_left` → final `room_state` |
+| Active `leave_seat` | final `game_state` → `game_finished` → final `room_state` → ACK | final `game_state` → `game_finished` → final `room_state` |
+
+成功 ACK 均含 `type`（原操作）、`success:true`、`rid`。離座者保留房間成員身分；離房者不接收自己的 `player_left` 或離房後 `room_state`。Owner 離房後依剩餘成員決定新 owner；Arena 紀錄按正式 outcome 結算，Rotation 不重新排入離開者。觀戰者離房不終止棋局。`logout` 仍僅限 lobby，不會自動認輸。Client 應先保存 `game_finished`，再處理 ACK 與 UI 切換，不要另送 `resign` 造成重複結算。
 
 ## 6. Message Flow：Matchmaking 與 Rematch
 
@@ -541,7 +581,7 @@ Room game 的觀戰者是房間成員；Direct game 與 Training 沒有對應房
 |---|---|---|
 | JSON 不合法 / 缺少必填或型別錯誤 | `type:error`, `invalid_request`（部分欄位有專用 invalid_*） | 修正資料，不重送相同錯誤內容 |
 | 未登入 | 原 request type / `not_logged_in` | 清除失效 session，登入 |
-| 未知操作 | `type:error`, `unknown_request` | 檢查 protocol 版本或拼字 |
+| 未知操作 | `type:error`, `unknown_request` | 檢查文件與 Server 是否為同一版本，以及拼字 |
 | 不符合業務狀態 | `player_busy`, `not_in_room`, `game_not_accessible` 等 | 依 ACK 與 authoritative snapshot 重繪 UI |
 | stale revision / 非法 move | `stale_position`, `not_your_turn`, `illegal_move` 等 | 不增加本地 revision，必要時重新 query |
 | 分析提交或結果失敗 | 失敗 ACK 或 terminal event `success:false` | 清除或保留 pending（依是否有既有 job_id），顯示錯誤 |
@@ -579,19 +619,20 @@ Client 開發優先順序：
 - [ ] ACK queue 與 generic error routing；Event 不能被 ACK wait 吃掉。
 - [ ] Session / room / matchmaking state manager；私人申請與 rematch 為獨立狀態。
 - [ ] 依權威 snapshot 渲染，區分 human / AI / spectator；不依靠 UI 推測 Server 狀態。
+- [ ] Room Mode 單向 Arena 切換、指定玩家觀戰（含 pending）、Active Leave 結算事件與 ACK 順序。
 - [ ] History 與 revision 同步，保存 final history；終局 ACK 不復活舊 game。
 - [ ] Hint/evaluation/post-game job_id、取消、過期結果和 timeout 處理。
 - [ ] Disconnection 清理與重新登入；不要宣稱 guest resume 已支援。
 - [ ] 以雙 Client + Spectator 實際測試訊息交通；訓練、Undo、Replay 與 Engine Error 均驗證。
 
-本階段不承諾：DB 持久化、帳號註冊登入、完整 rated wire workflow、guest session resume、heartbeat、TLS、跨連線訊息補送或即時 Stockfish progress。這些不是現有 protocol 的隱含功能。
+本階段不承諾：DB 持久化、帳號註冊登入、完整 rated wire workflow、guest session resume、heartbeat、TLS、跨連線訊息補送或即時 Stockfish progress、全域玩家搜尋、完整 FIDE dead-position solver。這些不是現有 protocol 的隱含功能。
 
 ### 文件與驗證來源
 
 - `server/src/application.cpp`：request dispatch、授權、event routing、settlement、stockfish job results。
 - `server/src/protocol.cpp`、`server/src/tcp_serv.cpp`：JSON framing、socket、buffer 與 event loop。
 - `server/src/{game,room,session,matchmaking,rating,stockfish}.cpp`：各 domain state 與 lifecycle。
-- `server/tests/test_application.py`：最終整合版測試（含原 92 項、15 項 final integration、4 項 robustness；本機測試 log：111 tests in 44.231s, OK (skipped=7)）。七項為未執行的慢速/午夜測試，不列為通過。
+- `server/tests/test_application.py`：前版已驗收 111 tests（104 PASS / 7 SKIP）；本輪更新 A67、新增 A93–A101 與 F24，共 121 tests。開發者新版 WSL log：121 tests in 109.969s，OK (skipped=7)，114 PASS / 0 FAIL。A93–A100、F19–F24 通過；A101、A39、A65、A66、A73、A82、A92 本次 SKIP。開發者確認舊跳過案例先前已測過，惟未提供逐項歷史 log；A101 新案例本次未驗收。
 - 外部 API 技術筆記：[JSON](JSON_API.md)、[Chess](chess_api.md)、[Clock](clock_api.md)、[Random](random_api.md)、[Elo](elo_update.md)、[Stockfish / UCI](stockfish_api.md)。這些不是完整 wire message schema；本文件以訊息時序與行為契約為重點，欄位細節仍以 application serializers / handlers 與測試為準。
 
-**版本核對：** 已確認 `3f35d7b` 包含 `create_training_game` / `cancel_assistance` dispatch、assistance duplicate check、buffer/FD limit、scheduler 與 PREPARING handler，且 `test_application.py` 包含 111 個測試。測試結果引用開發者本機 log，未在審閱環境重新執行；七項慢速／午夜測試仍未驗證。後續修改 wire behavior 時，應同步更新本文件及相關測試。
+**版本核對：** 既有行為以 `3f35d7b` 為已驗收基準；本輪 Application handlers 已核對上傳的本機程式，Room/Game 修改依本輪設計及新版開發者測試結果記錄；新版 commit 與 Room/Game 最終原始碼未獨立核對，本次未重新執行測試。後續 wire behavior 修改須同步更新本文件及相關測試。

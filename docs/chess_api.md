@@ -108,7 +108,7 @@ std::string san = chess::uci::moveToSan(board, move);
 最簡單可靠的方式是列舉合法走法，直接比對其標準 UCI 字串。既避免不可信資料進入內部 move parser，也避免錯誤的易位編碼與升變字串被接受。
 
 ```cpp
-// Example helper; 尚未加入專案。
+// Example helper; 參考範例，並非要求新增同名 function。
 #include <optional>
 #include <string_view>
 
@@ -161,7 +161,7 @@ if (move != chess::Move::NO_MOVE && board.isLegal(move)) {
 | `board.isRepetition(4)` | 四次先前出現 + 目前 = 五次重複 |
 | `board.isHalfMoveDraw()` | halfMoveClock >= 100 |
 | `board.halfMoveClock() >= 150` | 七十五步自動和棋的計數條件 |
-| `board.isInsufficientMaterial()` | 基本子力不足判斷，不涵蓋所有 dead positions |
+| `board.isInsufficientMaterial()` | 基本雙方子力不足判斷，不涵蓋所有 dead positions |
 
 `isGameOver()` 的 `GameResultReason` 包含 `CHECKMATE`、`STALEMATE`、`INSUFFICIENT_MATERIAL`、`FIFTY_MOVE_RULE`、`THREEFOLD_REPETITION`、`NONE`。Checkmate 時回傳 `GameResult::LOSE`，表示**當前走棋方輸棋**，不是固定指白方或黑方。
 
@@ -174,10 +174,47 @@ if (move != chess::Move::NO_MOVE && board.isLegal(move)) {
 | 三次重複、50 步 | 玩家可申請和棋（含符合規則的預定走法） |
 | 五次重複、75 步 | 自動和棋 |
 | Checkmate | 將死優先，包含達到 75 步的最後一步 |
-| Stalemate / Dead position | 自動和棋 |
+| Stalemate / Dead position | 自動和棋；現行 Dead Position 僅保守辨識 material-based 子力不足 |
 | 認輸、協議和棋、逾時 | Game Manager 處理，不是 Board API |
 
-`isInsufficientMaterial()` 只是基本檢查，不能保證涵蓋所有 dead positions，也不能直接判斷逾時時對方是否存在任何合法將死序列。這些是尚待設計及驗證的部分。不要使用 `isRepetitionFast()` 作正式裁判；此版本明確說明 hash collision 可能造成 false positive。
+不要使用 `isRepetitionFast()` 作正式裁判；此版本明確說明 hash collision 可能造成 false positive。
+
+### 本輪補強：單方面子力不足（2026-12-08）
+
+Library 的 `isInsufficientMaterial()` 是雙方的基礎判定，不能直接回答「指定 Color 是否能將死對手」。本輪在 Game Manager 增加 `has_insufficient_material(const chess::Board&, chess::Color) const`，不修改第三方 header。判定採保守的 material-based 規則，不搜尋所有可能的合法棋步序列，也不呼叫 Stockfish。
+
+| API | 用途 |
+|---|---|
+| `board.pieces(PieceType, Color)` | 指定顏色和棋子類型的 bitboard |
+| `board.pieces(PieceType)` | 兩方同一棋子類型的 bitboard |
+| `board.us(color).count()` | 指定顏色的棋子數，包含 King |
+| `Bitboard::pop()` | 取出一個 set bit 的棋盤 index（修改該 bitboard 副本） |
+| `chess::Square::same_color(a, b)` | 兩格是否同色 |
+| `~color` | 對方顏色 |
+
+| 指定方 | 對手 | Helper 回傳（子力不足） |
+|---|---|---|
+| K | K + Q | true |
+| K + N | K | true |
+| K + N | K + Q | true |
+| K + N | K + R | false（不確定無法將死） |
+| K + B | K + Q | true |
+| K + B | K + N | false |
+| K + N + N | K | false |
+| K + B + N | K | false |
+| K + P | K | false |
+
+`true` 表示可由子力確定該方無法將死；`false` 只表示 helper 無法證明子力不足，**不代表一定存在可達將死局面，更不代表能強制將死**。雙馬對單王即是 possible mate 與 forced mate 的重要差別。具有封鎖兵線或特殊必然死局的局面仍未完整辨識。
+
+### Game Manager 結算整合
+
+- `check_board_result()`：先判定 checkmate / stalemate，再判定兩方皆確定子力不足，並保持五次重複及 75 步結算規則。
+- `settle_timeout()`：判斷未逾時方的子力，若確定無法將死則 `outcome=draw`、`reason=timeout`。
+- `resign()`：先檢查逾時，再判斷認輸者對手的子力；不足時 `outcome=draw`、`reason=resignation`。
+- 對弈中 `leave_room` / `leave_seat` 沿用 `resign()`；不新增棋規 Enum 或 wire schema。Client 必須獨立解讀 outcome 與 reason。
+- `disconnect_forfeit()` 的斷線判負政策本輪不變；完整 deadline ordering 留待 Session Reconnection 階段。
+
+本輪測試：A99 `resignation_against_bare_king`、A100 `insufficient_material_auto_draw` 已在開發者新版 WSL log 中 PASS；A101 `timeout_against_bare_king` 本輪 SKIP。開發者表示舊跳過案例先前已測過，但本輪新增 A101 無獨立 PASS 紀錄。這不構成所有 FIDE dead-position 局面的完整驗收。規則參考 [FIDE Laws of Chess](https://handbook.fide.com/chapter/E012023) 5.1.2、5.2.2、6.9。
 
 ## 8. 最小 Smoke Test
 
@@ -220,4 +257,4 @@ g++ -std=c++17 -iquote third_party/chess tests/chess_smoke.cpp -o /tmp/netchess_
 - [Upstream commit recorded in VERSION.txt](https://github.com/Disservin/chess-library/tree/e6ef6b7a54a38534864f4cdafe8354162cd3e23e)
 - [Official documentation](https://disservin.github.io/chess-library/)
 
-本筆記是針對專案需求的 API reference，不是整套 Library 的完整手冊。已核對 API 原始碼，範例尚未在實際 vendored header 環境完成編譯與測試；Game Manager 的正式裁判、Undo、歷史同步及 Stockfish 整合仍未實作完成。
+本筆記是針對專案需求的 API reference，不是整套 Library 的完整手冊。已核對 API 原始碼；本輪 Game Manager helper 依開發者確認的實作設計與本機測試 log 記錄。正式裁判、Undo、歷史同步及 Stockfish 整合已具備核心功能；完整特殊棋規、dead-position solver、獨立 Perft/Oracle 尚待驗收。本文範例未在本次審閱環境重新編譯；新版 Game Manager 最終原始碼及 commit 未獨立核對。
