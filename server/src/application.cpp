@@ -2,6 +2,7 @@
 #include <iostream>
 #include <ctime>
 #include <chrono>
+#include <utility>
 
 application::application(std::uint16_t port) : tcp_serv(port), stockfish(2) {}
 
@@ -111,9 +112,9 @@ void application::handle_tick() {
 
     }
 
-    process_matchmaking();
-
     process_stockfish_results();
+
+    process_matchmaking();
 }
 
 json application::handle_guest_login(connid id, const json &request) {
@@ -230,6 +231,8 @@ json application::handle_authenticated(
     else if (type == "get_matchmaking_state") return handle_get_matchmaking_state(s);
     else if (type == "request_rematch") return handle_request_rematch(s, request);
     else if (type == "respond_rematch") return handle_respond_rematch(s, request);
+    else if (type == "create_training_game") return handle_create_training_game(s, request);
+    else if (type == "cancel_assistance") return handle_cancel_assistance(s, request);
     else if (type == "request_hint") return handle_request_hint(s, request);
     else if (type == "request_evaluation") return handle_request_evaluation(s, request);
     else if (type == "request_post_game_analysis") return handle_request_post_game_analysis(s, request);
@@ -2462,6 +2465,70 @@ void application::handle_ai_move_result(const search_result &result) {
     else broadcast_game_state(gid);
 }
 
+
+json application::handle_create_training_game(const session &s, const json &request) {
+    auto fail = [](const char *error) -> json {
+        return {{"type", "create_training_game"}, {"success", false}, {"error", error}};
+    };
+
+    if (!is_in_lobby(s.pid)) return fail("player_busy");
+
+    const auto mode_str = request.at("mode").get<std::string>();
+    training_mode mode;
+    if (mode_str == "challenge") mode = training_mode::CHALLENGE;
+    else if (mode_str == "assisted") mode = training_mode::ASSISTED;
+    else return fail("invalid_training_mode");
+
+    const auto color_str = request.at("color").get<std::string>();
+    color_preference color;
+    if (color_str == "white") color = color_preference::WHITE;
+    else if (color_str == "black") color = color_preference::BLACK;
+    else if (color_str == "random") color = color_preference::RANDOM;
+    else return fail("invalid_color");
+
+    const auto &minutes = request.at("minutes");
+    if (!minutes.is_number_integer() ||
+        (minutes != 0 && minutes != 1 && minutes != 3 && minutes != 5 && minutes != 10))
+        return fail("invalid_minutes");
+
+    const auto &difficulty = request.at("difficulty");
+    if (!difficulty.is_number_integer() || difficulty.get<std::uint64_t>() > 20)
+        return fail("invalid_difficulty");
+
+    auto gid = games.create_training_game(
+        s.pid, color, minutes.get<int>(),
+        training_settings{mode, difficulty.get<int>()}
+    );
+    if (!gid) return fail("create_training_game_failed");
+
+    clear_rematch(s.pid);
+    rooms.clear_join_requests(s.pid);
+
+    send_to_player(s.pid, {{"type", "game_started"}, {"rid", nullptr}, {"gid", *gid}});
+    broadcast_game_state(*gid);
+    try_submit_ai_move(*gid);
+
+    // Creation succeeded even if the initial AI submission subsequently aborted it.
+    return {{"type", "create_training_game"}, {"success", true}, {"gid", *gid}};
+}
+
+json application::handle_cancel_assistance(const session &s, const json &request) {
+    const auto &id_json = request.at("job_id");
+    if (!id_json.is_number_unsigned())
+        return {{"type", "cancel_assistance"}, {"success", false}, {"error", "invalid_job_id"}};
+
+    jobid id = id_json.get<jobid>();
+    auto it = assistance_jobs.find(id);
+    if (it == assistance_jobs.end() || it->second.requester != s.pid)
+        return {{"type", "cancel_assistance"}, {"success", false}, {"error", "assistance_not_accessible"}};
+
+    if (!it->second.cancel_requested) {
+        it->second.cancel_requested = true;
+        stockfish.cancel_job(id);
+    }
+    return {{"type", "cancel_assistance"}, {"success", true}, {"job_id", id}};
+}
+
 json application::handle_request_hint(const session &s, const json &request) {
     return submit_assistance_job(
         s,
@@ -2521,8 +2588,7 @@ json application::submit_assistance_job(
     for (const auto &[id, state] : assistance_jobs) {
         if (state.gid == gid &&
             state.revision == revision &&
-            state.requester == s.pid &&
-            state.purpose == purpose) {
+            state.requester == s.pid) {
 
             return {
                 {"type", type},
@@ -2709,9 +2775,16 @@ void application::handle_assistance_result(const search_result &result) {
         {"status", search_status_to_string(result.status)}
     };
 
+    if (state.cancel_requested) {
+        message["status"] = "cancelled";
+        message["error"] = "assistance_cancelled";
+        send_to_player(state.requester, message);
+        return;
+    }
+
     if (result.status != search_status::SUCCESS) {
 
-        message["error"] = result.error.empty()? 
+        message["error"] = result.error.empty()?
             "assistance_search_failed" : result.error;
 
         send_to_player(*job.requester, message);
