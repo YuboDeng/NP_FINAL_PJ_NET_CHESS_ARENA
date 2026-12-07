@@ -64,6 +64,8 @@ void application::handle_disconnect(connid id) {
 }
 
 void application::handle_tick() {
+    stockfish.tick();
+    
     process_daily_arena();
 
     auto expired = sessions.get_expired_sessions();

@@ -14,7 +14,7 @@
 using SA = sockaddr;
 
 tcp_serv::tcp_serv(std::uint16_t port) {
-    if ((listenfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) == -1)
+    if ((listenfd = socket(AF_INET, SOCK_STREAM, 0)) == -1)
         throw std::system_error(
             errno, std::generic_category(), "socket"
         );
@@ -54,6 +54,43 @@ tcp_serv::tcp_serv(std::uint16_t port) {
         );
     }
 
+    int flags;
+
+    if ((flags = fcntl(connfd, F_GETFL, 0)) == -1) {
+        int err = errno;
+        close(connfd);
+
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_GETFL"
+        );
+    }
+
+    if (fcntl(connfd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        int err = errno;
+        close(connfd);
+
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_SETFL"
+        );
+    }
+
+    if ((flags = fcntl(listenfd, F_GETFD, 0)) == -1) {
+        int err = errno;
+        close(listenfd);
+    
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_GETFD"
+        );
+    }
+    
+    if (fcntl(listenfd, F_SETFD, flags | FD_CLOEXEC) == -1) {
+        int err = errno;
+        close(listenfd);
+    
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_SETFD"
+        );
+    }
 }
 
 
@@ -156,6 +193,24 @@ void tcp_serv::accept_connections() {
 
         throw std::system_error(
             err, std::generic_category(), "fcntl F_SETFL"
+        );
+    }
+
+    if ((flags = fcntl(connfd, F_GETFD, 0)) == -1) {
+        int err = errno;
+        close(connfd);
+
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_GETFD"
+        );
+    }
+
+    if (fcntl(connfd, F_SETFD, flags | FD_CLOEXEC) == -1) {
+        int err = errno;
+        close(connfd);
+
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_SETFD"
         );
     }
 

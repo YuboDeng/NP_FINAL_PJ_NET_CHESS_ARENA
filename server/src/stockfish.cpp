@@ -338,3 +338,42 @@ void stockfish_manager::process_events(const fd_set &rset, const fd_set &wset) {
         }
     }
 }
+
+void stockfish_manager::tick() {
+    reap_engines();
+
+    const auto now = std::chrono::steady_clock::now();
+
+    for (auto &engine : engines) {
+        if (engine.state == engine_state::DEAD) continue;
+
+        if (engine.state_deadline == std::chrono::steady_clock::time_point{}) continue;
+
+        if (now >= engine.state_deadline) terminate_engine(engine);
+    }
+    
+    restart_dead_engines();
+}
+
+void stockfish_manager::restart_dead_engines() {
+    const auto now = std::chrono::steady_clock::now();
+
+    for (auto &engine : engines) {
+        if (engine.state != engine_state::DEAD) continue;
+
+        if (engine.pid != -1 || engine.readfd != -1 || engine.writefd != -1) continue;
+
+        if (engine.next_restart_at == std::chrono::steady_clock::time_point{}) {
+
+            engine.next_restart_at = now + restart_cooldown;
+
+            continue;
+        }
+
+        if (now < engine.next_restart_at) continue;
+
+        if (start_engine(engine)) engine.next_restart_at = {};
+        else engine.next_restart_at = now + restart_cooldown;
+        
+    }
+}

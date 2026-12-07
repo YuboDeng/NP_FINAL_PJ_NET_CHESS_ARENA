@@ -31,6 +31,7 @@ class stockfish_manager {
         std::string tx_buffer;
 
         std::chrono::steady_clock::time_point state_deadline{};
+        std::chrono::steady_clock::time_point next_restart_at{};
     };
 
     bool start_engine(engine_instance &engine);
@@ -48,10 +49,16 @@ class stockfish_manager {
     void process_buffer(engine_instance &engine);
     void handle_uci_line(engine_instance &engine, const std::string &line);
 
+    // prevent app crash
+    static constexpr auto restart_cooldown = std::chrono::seconds(5);
+    void restart_dead_engines();
+
 public:
     stockfish_manager(std::size_t pool_size = 2);
     ~stockfish_manager();
 
     void prepare_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) const;
     void process_events(const fd_set &rset, const fd_set &wset);
+
+    void tick();
 };
