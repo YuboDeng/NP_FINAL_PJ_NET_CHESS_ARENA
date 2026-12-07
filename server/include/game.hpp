@@ -134,6 +134,11 @@ class game_manager {
 
     void check_board_result(game &g);
 
+    bool has_insufficient_material(
+        const chess::Board &board,
+        chess::Color color
+    ) const;
+
     // time management helper function
     std::chrono::milliseconds get_remaining_time(
         const game &g,

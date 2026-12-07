@@ -11,6 +11,7 @@ Start a fresh disposable local development server before running this suite.
 Never point these tests at a shared or production server.
 Original exact-order regression tests and asynchronous integration tests are
 kept separate to preserve both kinds of assertions.
+Phase 1 adds A93-A101 and F24; A101 requires --slow.
 """
 
 import argparse
@@ -1557,8 +1558,7 @@ class ApplicationTests(unittest.TestCase):
         state = self.start_game(clients,pids,rid)
         a,b,c = clients
         for req,error in (({'type':'set_ready','ready':False},'set_ready_failed'),
-                          ({'type':'leave_seat'},'leave_seat_failed'),
-                          ({'type':'leave_room'},'leave_room_failed'),
+                          ({'type':'change_room_mode','mode':'rotation'},'change_room_mode_failed'),
                           ({'type':'change_game_settings','minutes':5,'rated':False},'change_game_settings_failed'),
                           ({'type':'assign_players','p1':pids[0],'p2':pids[2]},'assign_players_failed'),
                           ({'type':'logout'},'player_busy')):
@@ -2216,6 +2216,250 @@ class ApplicationTests(unittest.TestCase):
         # Outsider is sole member of another room; no arena event should have arrived.
         self.assertEqual(self.get_room_state(outsider)['rid'],other_rid)
 
+    # Phase 1 additions: mode changes, active departure, spectating and material.
+    def test_93_change_room_mode(self):
+        clients, pids, names, rid = self.game_room(n=3, mode='rotation')
+        a, b, c = clients
+        before = self.owner_mutation(a, rid, 'set_ready', (b, c), ready=True)
+        self.assert_seats(before, {pids[0]: True, pids[1]: False}, [pids[2]])
+        self.assert_error(b.request({'type':'change_room_mode','mode':'manual'}),
+                          'change_room_mode','not_room_owner')
+        self.assert_error(a.request({'type':'change_room_mode','mode':'invalid'}),
+                          'change_room_mode','invalid_room_mode')
+        self.assert_error(a.request({'type':'change_room_mode','mode':'rotation'}),
+                          'change_room_mode','change_room_mode_failed')
+        outsider = self.client()
+        self.login(outsider, 'ModeOutsider')
+        self.assert_error(outsider.request({'type':'change_room_mode','mode':'manual'}),
+                          'change_room_mode','not_in_room')
+        self.assertEqual(self.get_room_state(a), before)
+        for mode in ('manual', 'casual', 'rotation', 'casual', 'manual', 'rotation', 'arena'):
+            state = self.owner_mutation(a, rid, 'change_room_mode', (b, c), mode=mode)
+            self.assertEqual(state['mode'], mode)
+            self.assert_seats(state, {}, [])
+            self.assertEqual(state['members'], before['members'])
+            self.assertEqual(state['owner'], pids[0])
+            self.assertEqual(state['settings'], before['settings'])
+            self.assertEqual(state['name'], before['name'])
+            self.assertEqual(state['is_private'], before['is_private'])
+        self.assertIsNone(state['arena']['champion'])
+        self.assertEqual(state['arena']['win_streak'], 0)
+        for mode in ('casual', 'manual', 'rotation', 'arena'):
+            self.assert_error(a.request({'type':'change_room_mode','mode':mode}),
+                              'change_room_mode','change_room_mode_failed')
+        self.assertEqual(self.get_room_state(a), state)
+        self.cleanup_game_room(clients, pids, names, rid)
+
+    def check_active_leave(self, kind, mode):
+        clients, pids, names, rid = self.game_room(n=3, mode=mode)
+        a, b, c = clients
+        pa, pb, pc = pids
+        state = self.start_game(clients, pids, rid)
+        outcome = 'black_win' if state['white'] == pa else 'white_win'
+        expected = {'outcome':outcome,'reason':'resignation'}
+        a.send({'type':kind})
+        final = finished = None
+        for member in clients:
+            gs = self.validate_game_state(member.receive(), state['gid'], rid)
+            self.assertEqual(gs['result'], expected)
+            event = member.receive()
+            self.assertEqual(event['type'], 'game_finished')
+            self.assertEqual(event['gid'], state['gid'])
+            self.assertEqual(event['result'], expected)
+            self.assertEqual(event['history'], [])
+            self.assertEqual(event['ply'], 0)
+            if final is not None:
+                self.assertEqual(gs, final)
+                self.assertEqual(event, finished)
+            final, finished = gs, event
+        observers = clients[1:] if kind == 'leave_room' else clients
+        expected_members = pids[1:] if kind == 'leave_room' else pids
+        expected_seats = {pb:False, pc:False} if mode in ('arena','rotation') else {pb:False}
+        room = None
+        for member in observers:
+            if kind == 'leave_room':
+                self.assert_room_event(member, 'player_left', rid, pa, names[0])
+            updated = self.receive_room_state(member, rid)
+            self.assert_seats(updated, expected_seats, [])
+            self.assertEqual({m['pid'] for m in updated['members']}, set(expected_members))
+            self.assertNotIn(pa, updated['waiting_queue'])
+            if kind == 'leave_room':
+                self.assertIn(updated['owner'], (pb, pc))
+            else:
+                self.assertEqual(updated['owner'], pa)
+            if mode == 'arena':
+                self.assertEqual(updated['arena']['champion'], pb)
+                self.assertEqual(updated['arena']['win_streak'], 1)
+            if room is not None:
+                self.assertEqual(updated, room)
+            room = updated
+        self.assertEqual(a.receive(), {'type':kind,'success':True,'rid':rid})
+        for member in clients:
+            for cmd in ('get_game_state','get_game_history'):
+                self.assert_error(member.request({'type':cmd,'gid':state['gid']}),
+                                  cmd,'game_not_accessible')
+        if kind == 'leave_room':
+            self.assert_error(a.request({'type':'get_room_state'}),
+                              'get_room_state','not_in_room')
+            self.cleanup_game_room(clients[1:], pids[1:], names[1:], rid)
+        else:
+            self.assertEqual(self.get_room_state(a), room)
+            self.cleanup_game_room(clients, pids, names, rid)
+
+    def test_94_active_leave_room(self):
+        for mode in ('casual','manual','arena','rotation'):
+            with self.subTest(mode=mode):
+                self.check_active_leave('leave_room', mode)
+
+    def test_95_active_leave_seat(self):
+        for mode in ('casual','manual','arena','rotation'):
+            with self.subTest(mode=mode):
+                self.check_active_leave('leave_seat', mode)
+
+    def test_96_spectate_player_public(self):
+        clients, pids, names, rid = self.game_room()
+        a, b = clients
+        sp = self.client(); spid = self.login(sp, 'PlayerSpectator')
+        anon = self.client()
+        self.assert_error(anon.request({'type':'spectate_player','pid':pids[0]}),
+                          'spectate_player','not_logged_in')
+        for bad in (-1, 1.0, '1', True, None, 2**64):
+            self.assert_error(sp.request({'type':'spectate_player','pid':bad}),
+                              'spectate_player','invalid_pid')
+        self.assert_error(sp.request({'type':'spectate_player'}), 'error','invalid_request')
+        self.assert_error(sp.request({'type':'spectate_player','pid':2**64-1}),
+                          'spectate_player','player_not_online')
+        self.assert_error(sp.request({'type':'spectate_player','pid':pids[0]}),
+                          'spectate_player','player_not_in_game')
+        state = self.start_game(clients, pids, rid)
+        state = self.play_move(clients, pids, state, 'e2e4')
+        self.assert_error(a.request({'type':'spectate_player','pid':pids[1]}),
+                          'spectate_player','player_busy')
+        sp.send({'type':'spectate_player','pid':pids[0]})
+        self.assert_room_event(sp,'player_joined',rid,spid,'PlayerSpectator')
+        room = self.receive_room_state(sp,rid)
+        self.assertEqual(room['current_game'],state['gid'])
+        self.assertEqual(sp.receive(), {'type':'spectate_player','success':True,
+                                        'rid':rid,'pending':False})
+        for c in clients:
+            self.assert_room_event(c,'player_joined',rid,spid,'PlayerSpectator')
+            self.assertEqual(self.receive_room_state(c,rid),room)
+        clients.append(sp); pids.append(spid); names.append('PlayerSpectator')
+        self.game_query(sp,state)
+        self.history_query(sp,state,['e2e4'])
+        state = self.play_move(clients,pids,state,'e7e5')
+        self.resign_game(clients,pids,state,moves=['e2e4','e7e5'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_97_spectate_player_private(self):
+        a,b,sp = self.client(),self.client(),self.client()
+        names = ['PrivateOwner','PrivatePlayer','PrivateSpectator']
+        pids = [self.login(c,n) for c,n in zip((a,b,sp),names)]
+        pa,pb,ps = pids
+        rid = self.create_room(a,is_private=True)
+        self.submit_join_request(b,a,rid,pb,names[1])
+        self.approve_request(a,b,rid,pb,names[1])
+        self.owner_mutation(a,rid,'take_seat',(b,))
+        self.owner_mutation(b,rid,'take_seat',(a,))
+        state = self.start_game([a,b],pids[:2],rid)
+        self.assertEqual(sp.request({'type':'spectate_player','pid':pb}),
+                         {'type':'spectate_player','success':True,'rid':rid,'pending':True})
+        self.assertEqual(a.receive(), {'type':'join_request','rid':rid,'pid':ps,'username':names[2]})
+        self.assertNotIn(ps, {m['pid'] for m in self.get_room_state(b)['members']})
+        for cmd in ('get_game_state','get_game_history'):
+            self.assert_error(sp.request({'type':cmd,'gid':state['gid']}),cmd,'game_not_accessible')
+        self.approve_request(a,sp,rid,ps,names[2],(b,))
+        self.game_query(sp,state)
+        self.history_query(sp,state,[])
+        clients = [a,b,sp]
+        state = self.play_move(clients,pids,state,'e2e4')
+        self.resign_game(clients,pids,state,moves=['e2e4'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_98_spectate_direct_game_rejected(self):
+        a,b,sp = self.client(),self.client(),self.client()
+        pids = [self.login(a,'DirectA'),self.login(b,'DirectB')]
+        self.login(sp,'DirectSpectator')
+        state = self.start_direct_game([a,b],pids)
+        self.assert_error(sp.request({'type':'spectate_player','pid':pids[0]}),
+                          'spectate_player','game_not_spectatable')
+        self.assert_error(sp.request({'type':'get_game_state','gid':state['gid']}),
+                          'get_game_state','game_not_accessible')
+        self.resign_game([a,b],pids,state)
+
+    # Cooperative legal UCI sequence: White has only a king after 40 plies,
+    # while Black still has mating material. No arbitrary-FEN wire API needed.
+    BARE_WHITE_LINE = ('g2g4 g7g5 h2h4 g5h4 b1a3 h7h5 c2c3 h5g4 f1h3 g4h3 '
+                       'h1h2 b8c6 e2e4 b7b6 g1f3 g8h6 d2d4 c6d4 b2b3 d4b3 '
+                       'd1d6 b3c1 e1d1 c7d6 f3d2 c1a2 h2g2 h3g2 d2f1 a2c3 '
+                       'd1e1 c3e4 a1c1 e4f2 c1c7 d8c7 a3c4 c7c4 f1g3 h4g3').split()
+
+    def play_bare_white_line(self, clients, pids, state):
+        for uci in self.BARE_WHITE_LINE:
+            state = self.play_move(clients,pids,state,uci)
+        placement = state['fen'].split()[0]
+        self.assertEqual([p for p in placement if p.isupper()], ['K'])
+        self.assertIn('q', placement)
+        self.assertTrue(state['white_turn'])
+        return state
+
+    def test_99_resignation_against_bare_king(self):
+        # Black resigning is a draw; White resigning is still a Black win.
+        for resign_color, expected in (('black','draw'),('white','black_win')):
+            with self.subTest(resign_color=resign_color):
+                clients,pids,names,rid = self.game_room()
+                state = self.start_game(clients,pids,rid)
+                state = self.play_bare_white_line(clients,pids,state)
+                actor = clients[pids.index(state[resign_color])]
+                actor.send({'type':'resign','gid':state['gid']})
+                self.receive_final(clients,state,expected,'resignation',
+                                   self.BARE_WHITE_LINE,actor,'resign')
+                self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_100_insufficient_material_auto_draw(self):
+        # Cooperative line ending K vs K. All previous positions are live.
+        moves = ('h2h3 g7g5 h1h2 g5g4 h3g4 h7h5 h2h5 h8h5 g4h5 f8h6 '
+                 'a2a4 h6d2 b1d2 b7b5 a4b5 d7d6 a1a7 a8a7 h5h6 g8h6 '
+                 'g2g4 c8g4 f1h3 g4e2 g1e2 b8d7 h3d7 e8d7 b5b6 c7b6 '
+                 'e2f4 d6d5 f4d5 d8c7 d5e7 c7c2 d1c2 d7e7 c2a4 a7a4 '
+                 'e1d1 e7f6 b2b4 a4b4 d2b1 b4b1 d1c2 b1c1 c2c1 h6g4 '
+                 'c1d2 g4f2 d2e3 f2e4 e3e4 b6b5 e4d4 f6e7 d4d5 f7f6 '
+                 'd5c6 e7f7 c6b5 f6f5 b5c4 f7f6 c4b5 f5f4 b5c6 f6f7 '
+                 'c6d5 f7f6 d5d6 f6f5 d6c7 f5e5 c7d7 e5f5 d7c8 f5e5 '
+                 'c8b8 e5f6 b8a8 f6e5 a8a7 e5f6 a7b6 f6f7 b6c6 f7f8 '
+                 'c6c5 f8g7 c5d5 g7h8 d5c5 h8g8 c5d5 g8f7 d5e4 f7e8 e4f4').split()
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        for uci in moves[:-1]:
+            state = self.play_move(clients,pids,state,uci)
+        final,room,_ = self.play_move(clients,pids,state,moves[-1],
+                                      ('draw','insufficient_material'),moves)
+        self.assertEqual(sorted(p for p in final['fen'].split()[0] if p.isalpha()), ['K','k'])
+        self.assert_seats(room,dict.fromkeys(pids,False))
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1',
+                         'optional real clock timeout with bare king')
+    def test_101_timeout_against_bare_king(self):
+        clients,pids,names,rid = self.game_room(minutes=1)
+        state = self.start_game(clients,pids,rid,minutes=1)
+        state = self.play_bare_white_line(clients,pids,state)
+        state = self.play_move(clients,pids,state,'e1d2')
+        self.assertFalse(state['white_turn'])
+        for c in clients:
+            c.sock.settimeout(75)
+        try:
+            final,room,_ = self.receive_final(clients,state,'draw','timeout',
+                                              self.BARE_WHITE_LINE + ['e1d2'])
+            self.assertEqual(final['black_time'],0)
+            self.assertGreater(final['white_time'],0)
+            self.assert_seats(room,dict.fromkeys(pids,False))
+        finally:
+            for c in clients:
+                c.sock.settimeout(TIMEOUT)
+        self.cleanup_game_room(clients,pids,names,rid)
+
+
 class AsyncClient:
     """NDJSON stream client; unsolicited events are retained independently of ACKs."""
     def __init__(self, label):
@@ -2840,6 +3084,17 @@ class FinalServerTests(unittest.TestCase):
         self.ok(fresh.request('logout'))
         self.ok(survivor.request('logout'))
 
+    def test_24_spectate_training_rejected(self):
+        a = self.client('TrainingTarget')
+        spectator = self.client('TrainingSpectator')
+        gid = self.training(a, color='white', mode='assisted', minutes=0)
+        self.error(spectator.request('spectate_player', pid=a.pid),
+                   'game_not_spectatable', 'spectate_player')
+        self.error(spectator.request('get_game_state', gid=gid),
+                   'game_not_accessible', 'get_game_state')
+        self.finish(a, gid)
+
+
 
 def assert_peer_closed(test, sock, max_bytes):
     deadline = time.monotonic() + ASYNC_TIMEOUT
@@ -2971,13 +3226,13 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(f'NetChess Arena | {HOST}:{PORT} | async timeout={ASYNC_TIMEOUT}s', flush=True)
-    # skipUnless decorators were evaluated at import time. Enable only the five
-    # legacy slow methods when --slow is provided (midnight remains opt-in).
+    # skipUnless decorators were evaluated at import time. Enable the opt-in
+    # application slow methods when --slow is provided (midnight remains opt-in).
     if SLOW:
         for name in ('test_39_pending_request_expiration', 'test_65_idle_clock_timeout',
                      'test_66_disconnect_forfeit_before_clock_timeout',
                      'test_73_expired_owner_seat_fill_and_empty_room_deletion',
-                     'test_82_direct_game_disconnect_forfeit'):
+                     'test_82_direct_game_disconnect_forfeit', 'test_101_timeout_against_bare_king'):
             getattr(ApplicationTests, name).__unittest_skip__ = False
     unittest.main(argv=[sys.argv[0], *rest], verbosity=2)
 
