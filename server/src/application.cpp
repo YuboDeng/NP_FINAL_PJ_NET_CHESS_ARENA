@@ -112,6 +112,8 @@ void application::handle_tick() {
     }
 
     process_matchmaking();
+
+    process_stockfish_results();
 }
 
 json application::handle_guest_login(connid id, const json &request) {
@@ -217,6 +219,7 @@ json application::handle_authenticated(
     else if (type == "get_game_state") return handle_get_game_state(s, request);
     else if (type == "get_game_history") return handle_get_game_history(s, request);
     else if (type == "make_move") return handle_make_move(s, request);
+    else if (type == "undo_move") return handle_undo_move(s, request);
     else if (type == "resign") return handle_resign(s, request);
     else if (type == "offer_draw") return handle_offer_draw(s, request);
     else if (type == "respond_draw") return handle_respond_draw(s, request);
@@ -227,6 +230,10 @@ json application::handle_authenticated(
     else if (type == "get_matchmaking_state") return handle_get_matchmaking_state(s);
     else if (type == "request_rematch") return handle_request_rematch(s, request);
     else if (type == "respond_rematch") return handle_respond_rematch(s, request);
+    else if (type == "request_hint") return handle_request_hint(s, request);
+    else if (type == "request_evaluation") return handle_request_evaluation(s, request);
+    else if (type == "request_post_game_analysis") return handle_request_post_game_analysis(s, request);
+    else if (type == "cancel_post_game_analysis") return handle_cancel_post_game_analysis(s, request);
     
     
     return {
@@ -1455,6 +1462,8 @@ json application::handle_make_move(const session &s, const json &request) {
         };
     }
 
+    cancel_assistance_jobs(gid);
+
     snapshot = games.get_game_snapshot(gid);
 
     broadcast_game(*snapshot, {
@@ -1468,7 +1477,11 @@ json application::handle_make_move(const session &s, const json &request) {
     });
 
     if (snapshot->result.has_value()) settle_game(gid);
-    else broadcast_game_state(gid);
+    else{
+        broadcast_game_state(gid);
+
+        try_submit_ai_move(gid);
+    }
 
     return {
         {"type", "make_move"},
@@ -1664,6 +1677,9 @@ void application::settle_game(gameid gid) {
 
     if (!snapshot || !snapshot->result.has_value()) return;
 
+    cancel_ai_job(gid);
+    cancel_assistance_jobs(gid);
+
     const auto &result = *snapshot->result;
 
     std::optional<playerid> winner = std::nullopt;
@@ -1732,6 +1748,8 @@ void application::settle_game(gameid gid) {
 
     message["history"] = std::move(moves);
     message["ply"] = history->size();
+
+    archive_game(*snapshot, *history);
 
     // TODO: submit completed game record to DB Worker
 
@@ -2253,4 +2271,830 @@ void application::prepare_extra_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1)
 
 void application::process_extra_events(const fd_set &rset, const fd_set &wset) {
     stockfish.process_events(rset, wset);
+}
+
+void application::process_stockfish_results() {
+    while (auto result = stockfish.pop_result()) {
+
+        switch (result->job.purpose) {
+
+            case search_purpose::AI_MOVE:
+                handle_ai_move_result(*result);
+                break;
+
+            case search_purpose::HINT:
+            case search_purpose::EVALUATION:
+                handle_assistance_result(*result);
+                break;
+
+            case search_purpose::POST_GAME_ANALYSIS:
+                handle_post_game_analysis_result(*result);
+                break;
+        }
+    }
+}
+
+bool application::is_ai_turn(const game_snapshot &snapshot) {
+    if (!snapshot.training.has_value()) return false;
+
+    if (snapshot.result.has_value())
+        return false;
+
+    if (snapshot.white.has_value() == snapshot.black.has_value()) return false;
+
+    if (snapshot.white_turn) return !snapshot.white.has_value();
+
+    return !snapshot.black.has_value();
+}
+
+void application::cancel_ai_job(gameid gid) {
+    auto it = ai_jobs.find(gid);
+
+    if (it == ai_jobs.end()) return;
+
+    jobid id = it->second.id;
+
+    ai_jobs.erase(it);
+
+    stockfish.cancel_job(id);
+}
+
+void application::fail_ai_game(gameid gid, const std::string &error) {
+    std::cerr << "AI game " << gid << " failed: " << error << '\n';
+
+    cancel_ai_job(gid);
+
+    if (games.abort_game(gid)) settle_game(gid);
+}
+
+void application::try_submit_ai_move(gameid gid) {
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot || !is_ai_turn(*snapshot)) {
+        cancel_ai_job(gid);
+        return;
+    }
+
+    auto it = ai_jobs.find(gid);
+
+    if (it != ai_jobs.end()) {
+        if (it->second.revision == snapshot->revision) return;
+
+        cancel_ai_job(gid);
+    }
+
+    auto history = games.get_game_history(gid);
+
+    if (!history) {
+        fail_ai_game(gid, "Move history unavailable");
+        return;
+    }
+
+    search_job job{};
+
+    job.gid = gid;
+    job.revision = snapshot->revision;
+
+    job.requester = std::nullopt;
+
+    job.purpose = search_purpose::AI_MOVE;
+
+    job.movetime_ms = 1000;
+    job.skill_level = snapshot->training->difficulty;
+
+    job.moves.reserve(history->size());
+
+    for (const auto &record : *history) {
+        job.moves.emplace_back(chess::uci::moveToUci(record.move));
+    }
+
+    auto id = stockfish.submit_job(std::move(job));
+
+    if (!id.has_value()) {
+        fail_ai_game(gid, "AI job submission failed");
+        return;
+    }
+
+    ai_jobs.emplace(
+        gid,
+        ai_job_state{
+            *id,
+            snapshot->revision
+        }
+    );
+}
+
+void application::handle_ai_move_result(const search_result &result) {
+    gameid gid = result.job.gid;
+
+    auto it = ai_jobs.find(gid);
+
+    if (it == ai_jobs.end()) return;
+
+    if (it->second.id != result.job.id) return;
+
+    if (it->second.revision != result.job.revision) return;
+
+    ai_jobs.erase(it);
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot) return;
+
+    if (snapshot->revision != result.job.revision) return;
+
+    if (!is_ai_turn(*snapshot)) return;
+
+    if (result.status != search_status::SUCCESS) {
+        fail_ai_game(
+            gid,
+            result.error.empty()
+                ? "AI search failed"
+                : result.error
+        );
+
+        return;
+    }
+
+    if (!result.bestmove.has_value()) {
+        fail_ai_game(gid, "AI returned no move");
+        return;
+    }
+
+    move_result move_status = games.make_move(
+        gid,
+        std::nullopt,
+        result.job.revision,
+        *result.bestmove
+    );
+
+    if (move_status == move_result::TIMEOUT ||
+        move_status == move_result::GAME_FINISHED) {
+
+        settle_game(gid);
+        return;
+    }
+
+    if (move_status != move_result::SUCCESS) {
+        fail_ai_game(
+            gid,
+            move_result_to_string(move_status)
+        );
+
+        return;
+    }
+
+    snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot) return;
+
+    broadcast_game(*snapshot, {
+        {"type", "move_made"},
+        {"gid", gid},
+        {"pid", nullptr},
+        {"uci", *result.bestmove},
+        {"revision", snapshot->revision},
+        {"white_time", snapshot->white_time.count()},
+        {"black_time", snapshot->black_time.count()}
+    });
+
+    if (snapshot->result.has_value()) settle_game(gid);
+    else broadcast_game_state(gid);
+}
+
+json application::handle_request_hint(const session &s, const json &request) {
+    return submit_assistance_job(
+        s,
+        request,
+        search_purpose::HINT
+    );
+}
+
+json application::handle_request_evaluation(const session &s, const json &request) {
+    return submit_assistance_job(
+        s,
+        request,
+        search_purpose::EVALUATION
+    );
+}
+
+json application::submit_assistance_job(
+    const session &s,
+    const json &request,
+    search_purpose purpose
+) {
+    const std::string type = 
+        purpose == search_purpose::HINT? 
+            "request_hint" : "request_evaluation";
+
+    const auto &gid_json = request.at("gid");
+    const auto &revision_json = request.at("revision");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", type},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    if (!revision_json.is_number_unsigned()) {
+        return {
+            {"type", type},
+            {"success", false},
+            {"error", "invalid_revision"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    std::uint64_t revision = revision_json.get<std::uint64_t>();
+
+    if (!games.can_request_assistance(gid, s.pid, revision)) {
+        return {
+            {"type", type},
+            {"success", false},
+            {"error", "assistance_not_allowed"}
+        };
+    }
+
+    for (const auto &[id, state] : assistance_jobs) {
+        if (state.gid == gid &&
+            state.revision == revision &&
+            state.requester == s.pid &&
+            state.purpose == purpose) {
+
+            return {
+                {"type", type},
+                {"success", false},
+                {"error", "assistance_already_pending"},
+                {"job_id", id}
+            };
+        }
+    }
+
+    auto history = games.get_game_history(gid);
+
+    if (!history.has_value()) {
+        return {
+            {"type", type},
+            {"success", false},
+            {"error", "history_unavailable"}
+        };
+    }
+
+    search_job job{};
+
+    job.gid = gid;
+    job.revision = revision;
+    job.requester = s.pid;
+    job.purpose = purpose;
+
+    job.movetime_ms = 1000;
+    job.skill_level = 20;
+
+    job.moves.reserve(history->size());
+
+    for (const auto &record : *history) {
+        job.moves.emplace_back(
+            chess::uci::moveToUci(record.move)
+        );
+    }
+
+    auto id = stockfish.submit_job(std::move(job));
+
+    if (!id.has_value()) {
+        return {
+            {"type", type},
+            {"success", false},
+            {"error", "assistance_submission_failed"}
+        };
+    }
+
+    assistance_jobs.emplace(
+        *id,
+        assistance_job_state{
+            gid,
+            s.pid,
+            revision,
+            purpose
+        }
+    );
+
+    return {
+        {"type", type},
+        {"success", true},
+        {"job_id", *id},
+        {"gid", gid},
+        {"revision", revision}
+    };
+}
+
+std::string application::search_status_to_string(search_status status) {
+    switch (status) {
+        case search_status::SUCCESS:
+            return "success";
+
+        case search_status::FAILED:
+            return "failed";
+
+        case search_status::CANCELLED:
+            return "cancelled";
+
+        case search_status::TIMEOUT:
+            return "timeout";
+    }
+
+    return "unknown";
+}
+
+json application::serialize_search_info(
+    const search_info &info,
+    bool white_turn
+) {
+    json score = nullptr;
+
+    if (info.score.has_value()) {
+
+        const auto &s = *info.score;
+
+        std::string type = s.type == score_type::CP ? "cp" : "mate";
+
+        std::int64_t value = s.value;
+
+        score_bound bound = s.bound;
+
+        // convert to white's perspective
+        if (!white_turn) {
+            value = -value;
+
+            if (bound == score_bound::LOWERBOUND) bound = score_bound::UPPERBOUND;
+            else if (bound == score_bound::UPPERBOUND) bound = score_bound::LOWERBOUND;
+        }
+
+        std::string bound_str;
+
+        switch (bound) {
+            case score_bound::EXACT:
+                bound_str = "exact";
+                break;
+
+            case score_bound::LOWERBOUND:
+                bound_str = "lowerbound";
+                break;
+
+            case score_bound::UPPERBOUND:
+                bound_str = "upperbound";
+                break;
+        }
+
+        score = {
+            {"type", type},
+            {"value", value},
+            {"bound", bound_str},
+            {"perspective", "white"}
+        };
+    }
+
+    return {
+        {"depth", info.depth},
+        {"seldepth", info.seldepth},
+        {"score", score},
+        {"nodes", info.nodes},
+        {"nps", info.nps},
+        {"time_ms", info.time_ms},
+        {"pv", info.pv}
+    };
+}
+
+void application::handle_assistance_result(const search_result &result) {
+    const auto &job = result.job;
+
+    auto it = assistance_jobs.find(job.id);
+
+    if (it == assistance_jobs.end()) return;
+
+    auto state = it->second;
+
+    assistance_jobs.erase(it);
+
+    if (!job.requester.has_value()) return;
+
+    if (state.gid != job.gid ||
+        state.revision != job.revision ||
+        state.requester != *job.requester ||
+        state.purpose != job.purpose)
+        return;
+
+    if (!games.can_request_assistance(
+        job.gid,
+        *job.requester,
+        job.revision
+    )) return;
+
+    auto snapshot = games.get_game_snapshot(job.gid);
+
+    if (!snapshot.has_value()) return;
+
+    std::string type =
+        job.purpose == search_purpose::HINT? 
+            "hint_result" : "evaluation_result";
+
+    json message = {
+        {"type", type},
+        {"job_id", job.id},
+        {"gid", job.gid},
+        {"revision", job.revision},
+        {"success", false},
+        {"status", search_status_to_string(result.status)}
+    };
+
+    if (result.status != search_status::SUCCESS) {
+
+        message["error"] = result.error.empty()? 
+            "assistance_search_failed" : result.error;
+
+        send_to_player(*job.requester, message);
+
+        return;
+    }
+
+    if (job.purpose == search_purpose::HINT &&
+        !result.bestmove.has_value()) {
+
+        message["status"] = "failed";
+        message["error"] = "no_bestmove";
+
+        send_to_player(*job.requester, message);
+
+        return;
+    }
+
+    if (job.purpose == search_purpose::EVALUATION &&
+        (!result.info.has_value() || !result.info->score.has_value())) {
+
+        message["status"] = "failed";
+        message["error"] = "evaluation_unavailable";
+
+        send_to_player(*job.requester, message);
+
+        return;
+    }
+
+    message["success"] = true;
+
+    message["bestmove"] = result.bestmove.has_value()? json(*result.bestmove) : json(nullptr);
+
+    message["ponder"] = result.ponder.has_value()? json(*result.ponder) : json(nullptr);
+
+    message["info"] = result.info.has_value()? 
+        serialize_search_info(
+            *result.info,
+            snapshot->white_turn
+        )
+        : json(nullptr);
+
+    send_to_player(*job.requester, message);
+}
+
+void application::cancel_assistance_jobs(gameid gid) {
+    for (auto it = assistance_jobs.begin(); it != assistance_jobs.end();) {
+
+        if (it->second.gid != gid) {
+            it++;
+            continue;
+        }
+
+        jobid id = it->first;
+
+        it = assistance_jobs.erase(it);
+
+        stockfish.cancel_job(id);
+    }
+}
+
+json application::handle_undo_move(const session &s, const json &request) {
+    const auto &gid_json = request.at("gid");
+    const auto &revision_json = request.at("revision");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "undo_move"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    if (!revision_json.is_number_unsigned()) {
+        return {
+            {"type", "undo_move"},
+            {"success", false},
+            {"error", "invalid_revision"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+    std::uint64_t revision = revision_json.get<std::uint64_t>();
+
+    if (!games.undo_move(gid, s.pid, revision)) {
+        return {
+            {"type", "undo_move"},
+            {"success", false},
+            {"error", "undo_move_failed"}
+        };
+    }
+
+    // cancel outdated 
+    cancel_ai_job(gid);
+    cancel_assistance_jobs(gid);
+
+    auto snapshot = games.get_game_snapshot(gid);
+
+    if (!snapshot.has_value()) {
+        return {
+            {"type", "undo_move"},
+            {"success", false},
+            {"error", "game_not_found"}
+        };
+    }
+
+    broadcast_game_state(gid);
+
+    // schedule AI if necessary
+    try_submit_ai_move(gid);
+
+    return {
+        {"type", "undo_move"},
+        {"success", true},
+        {"gid", gid},
+        {"revision", snapshot->revision}
+    };
+}
+
+void application::archive_game(
+    const game_snapshot &snapshot,
+    const std::vector<move_record> &history
+) {
+    if (!snapshot.result.has_value()) return;
+ 
+    if (snapshot.result->outcome == game_outcome::ABORTED) return;
+
+    if (find_completed_game(snapshot.gid) != nullptr) return;
+
+    if (history.size() > 2048) return;
+
+    completed_game record{};
+
+    record.gid = snapshot.gid;
+
+    record.white = snapshot.white;
+    record.black = snapshot.black;
+
+    record.revision = snapshot.revision;
+
+    record.moves.reserve(history.size());
+
+    for (const auto &move : history) {
+        record.moves.emplace_back(
+            chess::uci::moveToUci(move.move)
+        );
+    }
+
+    completed_games.push_back(std::move(record));
+
+    while (completed_games.size() > max_completed_games) {
+        completed_games.pop_front();
+    }
+}
+
+const application::completed_game *
+application::find_completed_game(gameid gid) const {
+
+    for (const auto &record : completed_games) {
+        if (record.gid == gid) return &record;
+    }
+
+    return nullptr;
+}
+
+json application::handle_request_post_game_analysis(
+    const session &s,
+    const json &request
+) {
+    const auto &gid_json = request.at("gid");
+    const auto &ply_json = request.at("ply");
+
+    if (!gid_json.is_number_unsigned()) {
+        return {
+            {"type", "request_post_game_analysis"},
+            {"success", false},
+            {"error", "invalid_gid"}
+        };
+    }
+
+    if (!ply_json.is_number_unsigned()) {
+        return {
+            {"type", "request_post_game_analysis"},
+            {"success", false},
+            {"error", "invalid_ply"}
+        };
+    }
+
+    gameid gid = gid_json.get<gameid>();
+
+
+    const auto *record = find_completed_game(gid);
+
+    if (record == nullptr ||
+        (record->white != s.pid &&
+         record->black != s.pid)) {
+
+        return {
+            {"type", "request_post_game_analysis"},
+            {"success", false},
+            {"error", "game_not_accessible"}
+        };
+    }
+
+    if (ply_json.get<std::uint64_t>() >
+        record->moves.size()) {
+
+        return {
+            {"type", "request_post_game_analysis"},
+            {"success", false},
+            {"error", "invalid_ply"}
+        };
+    }
+
+    std::size_t ply = ply_json.get<std::size_t>();
+
+    for (const auto &entry : post_game_jobs) {
+
+        if (entry.second.requester == s.pid) {
+            return {
+                {"type", "request_post_game_analysis"},
+                {"success", false},
+                {"error", "analysis_already_pending"},
+                {"job_id", entry.first}
+            };
+        }
+    }
+
+    search_job job{};
+
+    job.gid = gid;
+    job.revision = record->revision;
+
+    job.requester = s.pid;
+
+    job.purpose = search_purpose::POST_GAME_ANALYSIS;
+
+    job.movetime_ms = 1500;
+    job.skill_level = 20;
+
+
+    job.moves.assign(
+        record->moves.begin(),
+        record->moves.begin() + ply
+    );
+
+    auto id = stockfish.submit_job(std::move(job));
+
+    if (!id.has_value()) {
+        return {
+            {"type", "request_post_game_analysis"},
+            {"success", false},
+            {"error", "analysis_submission_failed"}
+        };
+    }
+
+    post_game_jobs.emplace(
+        *id,
+        post_game_job_state{
+            gid,
+            s.pid,
+            record->revision,
+            ply
+        }
+    );
+
+    return {
+        {"type", "request_post_game_analysis"},
+        {"success", true},
+        {"gid", gid},
+        {"ply", ply},
+        {"job_id", *id}
+    };
+}
+
+void application::handle_post_game_analysis_result(const search_result &result) {
+    const auto &job = result.job;
+
+    auto it = post_game_jobs.find(job.id);
+
+    if (it == post_game_jobs.end()) return;
+
+    auto state = it->second;
+
+    post_game_jobs.erase(it);
+
+    if (!job.requester.has_value()) return;
+
+    if (state.gid != job.gid ||
+        state.requester != *job.requester ||
+        state.revision != job.revision ||
+        state.ply != job.moves.size())
+        return;
+
+    json message = {
+        {"type", "post_game_analysis_result"},
+        {"job_id", job.id},
+        {"gid", job.gid},
+        {"ply", state.ply},
+        {"success", false},
+        {"status", search_status_to_string(result.status)}
+    };
+
+    if (state.cancel_requested) {
+        message["status"] = "cancelled";
+        message["error"] = "analysis_cancelled";
+
+        send_to_player(state.requester, message);
+
+        return;
+    }
+
+    if (result.status != search_status::SUCCESS) {
+
+        message["error"] = result.error.empty()?  "analysis_failed" : result.error;
+
+        send_to_player(state.requester, message);
+
+        return;
+    }
+
+    if (!result.info.has_value() || !result.info->score.has_value()) {
+
+        message["status"] = "failed";
+        message["error"] = "analysis_unavailable";
+
+        send_to_player(state.requester, message);
+
+        return;
+    }
+
+
+    bool white_turn = state.ply % 2 == 0;
+
+    message["success"] = true;
+
+    message["bestmove"] = result.bestmove.has_value() ? json(*result.bestmove)  : json(nullptr);
+
+    message["ponder"] = result.ponder.has_value()? json(*result.ponder) : json(nullptr);
+
+    message["info"] = serialize_search_info(*result.info, white_turn);
+
+    send_to_player(state.requester, message);
+}
+
+json application::handle_cancel_post_game_analysis(
+    const session &s,
+    const json &request
+) {
+    const auto &id_json = request.at("job_id");
+
+    if (!id_json.is_number_unsigned()) {
+        return {
+            {"type", "cancel_post_game_analysis"},
+            {"success", false},
+            {"error", "invalid_job_id"}
+        };
+    }
+
+    jobid id = id_json.get<jobid>();
+
+    auto it = post_game_jobs.find(id);
+
+    if (it == post_game_jobs.end() || it->second.requester != s.pid) {
+
+        return {
+            {"type", "cancel_post_game_analysis"},
+            {"success", false},
+            {"error", "analysis_not_accessible"}
+        };
+    }
+
+    if (!it->second.cancel_requested) {
+
+        it->second.cancel_requested = true;
+
+        stockfish.cancel_job(id);
+    }
+
+    return {
+        {"type", "cancel_post_game_analysis"},
+        {"success", true},
+        {"job_id", id}
+    };
 }

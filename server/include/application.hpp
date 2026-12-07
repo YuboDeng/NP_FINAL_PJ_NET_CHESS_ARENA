@@ -72,6 +72,7 @@ class application : public tcp_serv {
     json handle_offer_draw(const session &s, const json &request);
     json handle_respond_draw(const session &s, const json &request);
     json handle_claim_draw(const session &s, const json &request);
+    json handle_undo_move(const session &s, const json &request);
 
     // matchmaking handlers
     json handle_join_matchmaking(const session &s, const json &request);
@@ -81,6 +82,23 @@ class application : public tcp_serv {
     // rematch handlers
     json handle_request_rematch(const session &s, const json &request);
     json handle_respond_rematch(const session &s, const json &request);
+
+    // stockfish handlers
+    json handle_request_hint(const session &s, const json &request);
+    json handle_request_evaluation(const session &s, const json &request);
+    json submit_assistance_job(const session &s, const json &request, search_purpose purpose);
+    
+    // post game handlers
+    json handle_request_post_game_analysis(
+        const session &s,
+        const json &request
+    );
+    
+    json handle_cancel_post_game_analysis(
+        const session &s,
+        const json &request
+    );
+    
 
     // cross manager handler 
     void try_start_room_game(roomid rid);
@@ -107,9 +125,11 @@ class application : public tcp_serv {
     static std::string game_outcome_to_string(game_outcome outcome);
     static std::string game_end_reason_to_string(game_end_reason reason);
     static std::string move_result_to_string(move_result result);
+    static std::string search_status_to_string(search_status status); // stockfish 
 
     json serialize_room_state(const room_snapshot &snapshot) const;
     json serialize_game_state(const game_snapshot &snapshot) const;
+    static json serialize_search_info(const search_info &info, bool white_turn);
 
     // rematch 
     bool can_rematch(const rematch_state &r);
@@ -121,6 +141,94 @@ class application : public tcp_serv {
     std::string last_arena_date = get_arena_date();
 
     void process_daily_arena();
+
+    // stockfish integration
+    void process_stockfish_results();
+    void handle_ai_move_result(const search_result &result);
+    void handle_assistance_result(const search_result &result);
+    void handle_post_game_analysis_result(const search_result &result);
+
+    // stockfish job tracking
+
+    struct ai_job_state {
+        jobid id;
+        std::uint64_t revision;
+    };
+
+    std::unordered_map<gameid, ai_job_state> ai_jobs;
+
+    // AI move management
+
+    static bool is_ai_turn(const game_snapshot &snapshot);
+
+    void try_submit_ai_move(gameid gid);
+
+    void cancel_ai_job(gameid gid);
+
+    void fail_ai_game(gameid gid, const std::string &error);
+
+    // stockfish result processing
+
+    void process_stockfish_results();
+
+    void handle_ai_move_result(const search_result &result);
+
+    void handle_assistance_result(const search_result &result);
+
+    void handle_post_game_analysis_result(const search_result &result);
+        
+    std::unordered_map<gameid, ai_job_state> ai_jobs;
+
+    // assistance job tracking
+
+    struct assistance_job_state {
+        gameid gid;
+        playerid requester;
+        std::uint64_t revision;
+        search_purpose purpose;
+    };
+
+    std::unordered_map<jobid, assistance_job_state> assistance_jobs;
+
+    void cancel_assistance_jobs(gameid gid);
+
+    // in mem storage(waiting for db to fin)
+    struct completed_game {
+        gameid gid;
+
+        std::optional<playerid> white;
+        std::optional<playerid> black;
+
+        std::uint64_t revision;
+
+        std::vector<std::string> moves;
+    };
+
+    std::deque<completed_game> completed_games;
+
+    static constexpr std::size_t max_completed_games = 128;
+
+    void archive_game(
+        const game_snapshot &snapshot,
+        const std::vector<move_record> &history
+    );
+    
+    const completed_game *find_completed_game(gameid gid) const;
+
+    // Post-game analysis tracking
+
+    struct post_game_job_state {
+        gameid gid;
+        playerid requester;
+
+        std::uint64_t revision;
+
+        std::size_t ply;
+
+        bool cancel_requested = false;
+    };
+
+    std::unordered_map<jobid, post_game_job_state> post_game_jobs;
 protected:
     void handle_msg(connid id, const std::string &msg) override;
     void handle_disconnect(connid id) override;

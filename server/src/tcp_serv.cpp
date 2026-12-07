@@ -56,18 +56,18 @@ tcp_serv::tcp_serv(std::uint16_t port) {
 
     int flags;
 
-    if ((flags = fcntl(connfd, F_GETFL, 0)) == -1) {
+    if ((flags = fcntl(listenfd, F_GETFL, 0)) == -1) {
         int err = errno;
-        close(connfd);
+        close(listenfd);
 
         throw std::system_error(
             err, std::generic_category(), "fcntl F_GETFL"
         );
     }
 
-    if (fcntl(connfd, F_SETFL, flags | O_NONBLOCK) == -1) {
+    if (fcntl(listenfd, F_SETFL, flags | O_NONBLOCK) == -1) {
         int err = errno;
-        close(connfd);
+        close(listenfd);
 
         throw std::system_error(
             err, std::generic_category(), "fcntl F_SETFL"
