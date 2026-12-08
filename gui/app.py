@@ -135,7 +135,7 @@ class Board(tk.Canvas):
         self.delete("all");s,ox,oy=self.layout();a=self.app
         cells=board_squares(a.fen());g=a.display_game()
         hist=a.history()
-        last=(hist[-1].get("uci","") if hist and not a.state.get("analysis_fen") else "")
+        last=(hist[-1].get("uci","") if hist and not a.analyzing() else "")
         premove=a.state.get("premove","") if a.live_board() else ""
         legal=a.state.get("legal_moves",[]) if a.board_enabled() else []
         targets={u[2:4] for u in legal if self.selected and u[:2]==self.selected}
@@ -177,6 +177,7 @@ class App:
         self.page=None;self.flipped=False;self.replay_gid=None;self.replay_ply=None
         self.clock_at=time.monotonic();self.wait_until=0;self.next_refresh=0
         self.auto_login=None;self.user_name="";self.applied={};self.last_ack=None
+        self.pending_rematch=None;self.nav_signature=None
         self.last_game=None;self.last_room=None;self.last_finished=None
         self.board_widget=None;self.action_signature=None;self.widgets={};self.chat_var=tk.StringVar()
         self.host=tk.StringVar(value="127.0.0.1");self.port=tk.StringVar(value="8080")
@@ -269,7 +270,8 @@ class App:
         return self.game()
     def history(self):
         return self.display_game().get("history",[]) if self.replay_gid is not None else self.state.get("history",[])
-    def fen(self):return self.state.get("analysis_fen") or self.display_game().get("fen") or START_FEN
+    def analyzing(self):return self.replay_ply is not None and bool(self.state.get("analysis_fen")) and not self.state.get("playing")
+    def fen(self):return (self.state.get("analysis_fen") if self.analyzing() else None) or self.display_game().get("fen") or START_FEN
     def name_for(self,pid,fallback="Opponent"):
         return member_name(self.room(),pid,self.pid(),self.user_name,fallback)
     def busy(self):return self.state.get("busy",False) or time.monotonic()<self.wait_until
@@ -293,32 +295,37 @@ class App:
             port=int(self.port.get())
             if not host or not name or not 1<=port<=65535:raise ValueError()
             self.bridge.start(host,port);self.state={};self.auto_login=name
-            self.user_name=name;self.wait_until=0;self.last_ack=None;self.applied.clear()
+            self.user_name=name;self.wait_until=0;self.last_ack=None;self.applied.clear();self.pending_rematch=None
+            self.replay_gid=self.replay_ply=None
             self.last_game=self.last_room=self.last_finished=None
             self.status.set("Connecting…")
         except (OSError,ValueError):
             self.status.set("Check address, port and guest name; build the C++ client first.")
     def disconnect(self):
         if self.state.get("playing") and not messagebox.askyesno("Disconnect","Your active game may be lost. Disconnect?",parent=self.root):return
-        self.bridge.stop();self.state={};self.auto_login=None;self.applied.clear()
+        self.bridge.stop();self.state={};self.auto_login=None;self.applied.clear();self.pending_rematch=None
         self.replay_gid=self.replay_ply=None;self.last_game=self.last_room=self.last_finished=None
         self.show("login");self.status.set("Disconnected")
     def close(self):self.bridge.stop();self.root.destroy()
     def nav_update(self):
-        for w in self.nav.winfo_children():w.destroy()
         auth=self.authenticated()
-        if auth:
-            for title,page,ok in [("Lobby","lobby",True),("Room","room",bool(self.room())),
-                                  ("Game","game",bool(self.game()) or self.replay_gid is not None),
-                                  ("History","history",True)]:
-                if ok:self.button(self.nav,title,lambda p=page:self.navigate(p),accent=self.page==page)
+        signature=(auth,self.page,bool(self.room()),bool(self.game()) or self.replay_gid is not None,self.is_lobby())
+        if self.nav_signature!=signature:
+            self.nav_signature=signature
+            for w in self.nav.winfo_children():w.destroy()
+            if auth:
+                for title,page,ok in [("Lobby","lobby",True),("Room","room",bool(self.room())),
+                                      ("Game","game",bool(self.game()) or self.replay_gid is not None),
+                                      ("History","history",True)]:
+                    if ok:self.button(self.nav,title,lambda p=page:self.navigate(p),accent=self.page==page)
+                if self.is_lobby():self.button(self.nav,"Sign out",lambda:self.send("logout"))
         self.identity.configure(text=self.user_name+"  ·  Guest" if auth else "Connected" if self.state.get("connected") else "Offline")
         self.disconnect_btn.configure(state="normal" if self.bridge.proc and self.bridge.proc.poll() is None else "disabled")
     def navigate(self,page):
         if page=="room" and not self.room():page="lobby"
         if page=="game" and self.game() and self.replay_gid is not None:self.return_live();return
         if page!="game" and self.state.get("analysis_fen"):
-            self.local("local_analysis_close")
+            self.local("local_analysis_close");self.replay_ply=None
         self.show(page)
     def show(self,page):
         self.page=page;self.widgets={};self.board_widget=None;self.action_signature=None
@@ -352,9 +359,9 @@ class App:
         bar=self.row(self.body);self.label(bar,"Rooms",style="Heading.TLabel").pack(side="left",padx=(0,12))
         ttk.Entry(bar,textvariable=self.filter,width=24).pack(side="left",padx=5)
         self.button(bar,"Refresh",lambda:self.send("list_rooms"))
-        self.button(bar,"Join / watch",self.join_room,True)
-        self.button(bar,"Cancel application",self.cancel_application)
-        self.button(bar,"Cancel search",lambda:self.send("leave_matchmaking"))
+        self.widgets["join"]=self.button(bar,"Join / watch",self.join_room,True)
+        self.widgets["cancel_application"]=self.button(bar,"Cancel application",self.cancel_application)
+        self.widgets["cancel_search"]=self.button(bar,"Cancel search",lambda:self.send("leave_matchmaking"))
         self.widgets["rooms"]=self.tree(self.body,("name","mode","access","seats","members"),
                                            ("Room","Mode","Access","Seats","Members"),(260,120,100,80,80),height=9)
         self.widgets["rooms"].bind("<Double-1>",lambda _:self.join_room())
@@ -363,7 +370,7 @@ class App:
         self.filter_bound=True
         foot=self.row(self.body)
         self.label(foot,"Join an occupied room to observe its live game. Private rooms require approval.",style="Muted.TLabel").pack(side="left")
-        self.button(foot,"Advanced: watch by ID",self.watch_by_id,side="right")
+        self.widgets["watch"]=self.button(foot,"Advanced: watch by ID",self.watch_by_id,side="right")
         self.next_refresh=0
     def filter_changed(self,*_):
         if self.page=="lobby":self.update_lobby()
@@ -371,6 +378,8 @@ class App:
         if "rooms" not in self.widgets:return
         for i in range(3):
             self.widgets["lobby_action_"+str(i)].configure(state="normal" if self.is_lobby() else "disabled")
+        for key,on in (("join",self.is_lobby()),("watch",self.is_lobby()),("cancel_application",bool(self.applied) and self.is_lobby()),("cancel_search",bool(self.state.get("queued")))):
+            self.widgets[key].configure(state="normal" if on else "disabled")
         self.widgets["queue"].configure(text="Searching for an opponent…" if self.state.get("queued") else
             "You are in a room or game. Return using the navigation above." if not self.is_lobby() else "")
         term=self.filter.get().casefold()
@@ -422,6 +431,7 @@ class App:
     def cancel_application(self):
         if self.page!="lobby":return
         rid=self.pick(self.widgets["rooms"])
+        if rid not in self.applied and len(self.applied)==1:rid=next(iter(self.applied))
         if rid in self.applied:self.send("cancel_join_request",rid=rid)
     def watch_by_id(self):
         if not self.is_lobby():return
@@ -436,9 +446,10 @@ class App:
         self.label(left,"Members",style="Heading.TLabel").pack(anchor="w")
         self.widgets["members"]=self.tree(left,("name","role","status"),("Player","Role","Status"),(190,120,100))
         self.widgets["host_actions"]=self.row(left)
-        self.label(left,"Join requests",style="Heading.TLabel").pack(anchor="w")
-        self.widgets["requests"]=self.tree(left,("name","online"),("Applicant","Status"),(190,100),height=3)
-        self.widgets["request_actions"]=self.row(left)
+        request_panel=ttk.Frame(left);self.widgets["request_panel"]=request_panel
+        self.label(request_panel,"Join requests",style="Heading.TLabel").pack(anchor="w")
+        self.widgets["requests"]=self.tree(request_panel,("name","online"),("Applicant","Status"),(190,100),height=3)
+        self.widgets["request_actions"]=self.row(request_panel)
         self.make_chat(right)
     def make_chat(self,parent):
         self.label(parent,"Room chat",style="Heading.TLabel").pack(anchor="w",pady=(0,6))
@@ -467,6 +478,9 @@ class App:
         self.rows(self.widgets["members"],((m["pid"],(m.get("username",""),
                    ("Host · " if m["pid"]==r.get("owner") else "")+("Seated" if m["pid"] in seats else "Waiting" if m["pid"] in queue_ids else "Spectator"),
                    "Offline" if not m.get("online") else "Ready" if seats.get(m["pid"]) else "Online")) for m in r.get("members",[])))
+        panel=self.widgets["request_panel"]
+        if p["owner"] and not panel.winfo_manager():panel.pack(fill="x")
+        elif not p["owner"] and panel.winfo_manager():panel.pack_forget()
         self.rows(self.widgets["requests"],((m["pid"],(m.get("username",""),"Offline" if m.get("online") is False else "Pending")) for m in self.state.get("requests",[]) if p["owner"]))
         signature=(tuple(p.items()),bool(self.game()),len(r.get("members",[])))
         if signature!=self.action_signature:
@@ -560,7 +574,7 @@ class App:
         return name,clock
     def update_game(self):
         g=self.display_game();hist=self.history();s=self.state
-        analysis=bool(s.get("analysis_fen"));live=self.live_board();playing=live and s.get("playing") and g.get("result") is None
+        analysis=self.analyzing();live=self.live_board();playing=live and s.get("playing") and g.get("result") is None
         self.widgets["game_title"].configure(text="Local analysis" if analysis else "Game review" if self.replay_gid is not None else
             "Your game" if playing else "Live spectating" if live else "Game")
         room=self.room();players={g.get("white"),g.get("black")}
@@ -602,7 +616,7 @@ class App:
                         self.button(extra,"Evaluate",lambda:self.game_send("request_evaluation",revision=self.game().get("revision")))
                     if assist:self.button(extra,"Cancel engine",lambda:self.send("cancel_assistance",job_id=assist[0]["job_id"]))
             else:
-                if can_review and not analysis:self.button(f,"Review position",lambda:self.open_ply(len(hist)),True)
+                if can_review and not analysis:self.button(f,"Review position",lambda:self.open_ply(len(self.history())),True)
                 if analysis:
                     self.button(f,"Undo variation",lambda:self.local("local_analysis_undo"))
                     self.button(f,"Redo variation",lambda:self.local("local_analysis_redo"))
@@ -620,10 +634,10 @@ class App:
         self.update_clocks()
     def update_clocks(self):
         if self.page!="game" or "top_clock" not in self.widgets:return
-        g=self.display_game();live=self.live_board() and not self.state.get("analysis_fen")
+        g=self.display_game();live=self.live_board() and not self.analyzing()
         elapsed=time.monotonic()-self.clock_at if live else 0
         display=g
-        if self.replay_ply is not None and self.state.get("analysis_fen"):
+        if self.analyzing():
             display=dict(g);hist=self.history();n=self.replay_ply
             if n and n<=len(hist):
                 display.update({k:hist[n-1].get(k,0) for k in ("white_time","black_time")})
@@ -640,11 +654,11 @@ class App:
             if r.get("gid")!=g.get("gid") or not r.get("success"):continue
             if self.replay_gid is not None:
                 if r.get("type")=="post_game_analysis_result" and r.get("ply")==self.replay_ply:matches.append(r)
-            elif self.live_board() and not self.state.get("analysis_fen") and self.state.get("assisted") and self.state.get("my_turn") and r.get("revision")==g.get("revision"):
+            elif self.live_board() and not self.analyzing() and self.state.get("assisted") and self.state.get("my_turn") and r.get("revision")==g.get("revision"):
                 matches.append(r)
         return max(matches,key=lambda r:r.get("job_id",0)) if matches else {}
     def current_hint(self):
-        if self.live_board() and not self.state.get("analysis_fen") and self.state.get("assisted") and self.state.get("my_turn"):
+        if self.live_board() and not self.analyzing() and self.state.get("assisted") and self.state.get("my_turn"):
             hints=[r for r in as_values(self.state.get("results")) if r.get("type")=="hint_result" and r.get("success") and
                    r.get("gid")==self.game().get("gid") and r.get("revision")==self.game().get("revision")]
             if hints:return max(hints,key=lambda r:r.get("job_id",0)).get("bestmove") or ""
@@ -663,12 +677,12 @@ class App:
             w,h=c.winfo_width(),c.winfo_height();c.create_rectangle(0,0,w,h,fill="#252824",outline="")
             c.create_rectangle(0,0,w*share,h,fill="#f2eee2",outline="")
     def board_enabled(self):
-        return self.page=="game" and (bool(self.state.get("analysis_fen")) and not self.state.get("playing") or
+        return self.page=="game" and (self.analyzing() or
                self.live_board() and self.state.get("playing") and self.game().get("result") is None)
     def can_select(self,sq):
         piece=board_squares(self.fen()).get(sq)
         if not piece:return False
-        if self.state.get("analysis_fen") or self.state.get("my_turn"):
+        if self.analyzing() or self.state.get("my_turn"):
             return any(u[:2]==sq for u in self.state.get("legal_moves",[]))
         return piece.isupper()==(self.game().get("white")==self.pid())
     def choose_promotion(self,white):
@@ -684,8 +698,8 @@ class App:
         return selected[0] if selected else None
     def move(self,u):
         if not self.board_enabled():return
-        if self.state.get("analysis_fen"):self.local("local_analysis_move",uci=u)
-        elif not self.busy():self.local("local_move",uci=u)
+        if self.analyzing():self.local("local_analysis_move",uci=u)
+        elif not self.busy() and self.local("local_move",uci=u):self.wait_until=time.monotonic()+.18
     def flip(self):
         self.flipped=not self.flipped
         if self.page=="game":self.update_game()
@@ -764,7 +778,12 @@ class App:
             self.status.set(new.get("status","Disconnected"));self.nav_update();return
         self.handle_ack(new.get("ack"))
         if self.authenticated():
-            for n in new.get("notices",[]):
+            notices=new.get("notices",[]);prior=old.get("notices",[])
+            overlap=0
+            for count in range(min(len(prior),len(notices)),0,-1):
+                if prior[-count:]==notices[:count]:
+                    overlap=count;break
+            for n in notices[overlap:]:
                 if n.get("type") in ("join_request_rejected","join_request_cancelled","join_request_approved"):
                     self.applied.pop(n.get("rid"),None)
             gid=self.game().get("gid");rid=self.room().get("rid")
@@ -775,11 +794,12 @@ class App:
                 self.flipped=self.game().get("black")==self.pid();self.show("game")
             elif gid is None and finished is not None and finished!=self.last_finished:
                 self.replay_gid=finished;self.replay_ply=None
+                if new.get("analysis_fen"):self.local("local_analysis_close")
                 self.flipped=self.display_game().get("black")==self.pid();self.show("game")
             elif rid is not None and rid!=self.last_room and gid is None:
                 self.applied.pop(rid,None);self.chat_var.set("");self.show("room")
                 if self.room().get("owner")==self.pid():self.next_refresh=0
-            elif rid is None and self.last_room is not None and self.page=="room":self.show("lobby")
+            elif rid is None and self.last_room is not None and (self.page=="room" or self.page=="game" and self.replay_gid is None):self.show("lobby")
             elif self.page=="login":self.show("lobby")
             self.last_game,self.last_room,self.last_finished=gid,rid,finished
             notices=new.get("notices",[])
@@ -800,16 +820,17 @@ class App:
                 elif status.startswith("Premove:"):self.status.set("Premove queued. Right-click the board to cancel.")
                 elif "timeout" in status.lower():self.status.set(status)
             self.nav_update();self.update_page()
-        elif self.page!="login":self.show("login")
+        elif self.page!="login":
+            self.replay_gid=self.replay_ply=None;self.applied.clear();self.pending_rematch=None
+            self.last_game=self.last_room=self.last_finished=None
+            self.show("login");self.status.set("Signed out.")
     def tick(self):
-        latest=None
-        while True:
+        for _ in range(32):
             try:g,item=self.bridge.inbox.get_nowait()
             except queue.Empty:break
             if g==self.bridge.generation:
                 # Process every full snapshot in arrival order; transient game transitions
                 # and ACKs can carry user-visible information.
-                latest=item
                 self.handle_snapshot(item)
         if getattr(self,"pending_rematch",None) and self.authenticated() and not self.busy():
             gid,yes=self.pending_rematch;self.pending_rematch=None
