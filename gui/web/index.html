@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>NetChess Arena</title><link rel="stylesheet" href="style.css"></head><body>
+<header><div class="brand"><span class="mark">♞</span><div>NETCHESS<span class="accent"> ARENA</span><small>PLAY · OBSERVE · CONNECT</small></div></div><div class="header-right"><span id="connection" class="connection">Offline</span><span id="identity"></span><button id="disconnect" class="ghost" hidden>Disconnect</button></div></header>
+<div class="shell"><aside id="nav" hidden><div class="eyebrow">ARENA</div><button data-page="lobby">⌂ &nbsp; Lobby</button><button data-page="room">♟ &nbsp; Room</button><button data-page="game">♜ &nbsp; Board</button><button data-page="history">◷ &nbsp; History</button><div class="aside-foot">NETCHESS / LAN EDITION<small>C++ · TCP · WebGL</small></div></aside><main id="main"></main></div>
+<footer><span id="status" role="status">Ready to connect</span><span class="footer-right">SERVER-AUTHORITATIVE CHESS</span></footer>
+<dialog id="dialog"><form id="form"><h2 id="form-title"></h2><div id="fields"></div><div class="actions"><button type="button" class="ghost" id="form-cancel">Cancel</button><button type="submit" class="primary" id="form-submit">Continue</button></div></form></dialog>
+<script src="board.js" defer></script><script src="app.js" defer></script></body></html>

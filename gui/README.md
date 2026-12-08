@@ -41,3 +41,26 @@ clock and evaluation formatting; they do not establish live GUI correctness.
 Manually verify two guests, private approval, room modes, match, assisted
 training, spectator, replay, and disconnect. The full-app branch remains a
 prototype until real-server integration is verified.
+
+## Immersive browser UI (experimental)
+Build the same C++ client, then run:
+
+    python3 gui/web_app.py --no-open
+
+Open the exact printed localhost URL in a WebGL 2 browser (Chrome/Edge/Firefox).
+The URL contains a local UI authorization token; do not share it. Use a
+separate launcher process per player. The HTTP bridge is loopback-only; each
+device runs its own bridge and C++ client and connects to the same remote
+chess TCP server. Nothing is fetched from a CDN or the Internet.
+
+The renderer generates all six chess piece meshes procedurally, with GLSL
+lighting, shadow mapping, animated move transitions, camera orbit (right drag),
+zoom (scroll), top view, flip and a 2D fallback. Both browser and Tkinter
+clients share the existing controller and authoritative TCP protocol.
+The browser UI is additional, not a replacement for the tested desktop fallback.
+This is WebGL 2 / GLSL ES with JavaScript rendering code, not native C++ OpenGL.
+
+Before the demo verify GPU/WebGL availability, mouse picking, promotion,
+castling, captures, spectator synchronization, private room approvals and
+the real server on two devices. Geometry and JS syntax checks alone do not
+prove browser or end-to-end correctness.
