@@ -5,3 +5,6 @@
 .vscode/
 build/
 .env
+/client/client
+/client/obj/
+/client/client_gui
