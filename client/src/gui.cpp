@@ -88,6 +88,11 @@ private:
     bool replay_mode = false;
     int ai_level = 3;
     bool ai_black = false;
+    int ai_color = 0;            // server training: 0 white, 1 black, 2 random
+    bool ai_assisted = true;     // server training: assisted (hint/eval/undo) or challenge
+    int ai_minutes = 0;          // server training clock, 0 = untimed
+    Field f_watch;
+    bool arena_confirm = false;
     int room_minutes = 5, mm_minutes = 5;
     int room_mode = 0;
     bool room_private = false;
@@ -365,8 +370,7 @@ private:
             pre_sq.insert(sq_index(app.st.premove->substr(0, 2)));
             pre_sq.insert(sq_index(app.st.premove->substr(2, 2)));
         }
-        if (!replay_mode && app.st.game && app.hint_move.size() >= 4 && app.hint_rev == app.st.game->revision &&
-            !app.hint_req) {
+        if (!replay_mode && app.hint_move.size() >= 4 && app.hint_fen == v.board.getFen()) {
             hint_sq.insert(sq_index(app.hint_move.substr(0, 2)));
             hint_sq.insert(sq_index(app.hint_move.substr(2, 2)));
         }
@@ -537,18 +541,41 @@ private:
     }
 
     float panel_ai(float y) {
-        y = section("PLAY AGAINST STOCKFISH (OFFLINE)", y);
-        text("Level", PX, y + 5, 15, MUTED);
-        if (button("-", PX + 56, y, 30)) ai_level = std::max(1, ai_level - 1);
-        text(std::to_string(ai_level), PX + 98, y + 4, 17);
-        if (button("+", PX + 120, y, 30)) ai_level = std::min(8, ai_level + 1);
-        if (button(ai_black ? "Play black" : "Play white", PX + 166, y, 120)) ai_black = !ai_black;
-        if (button(app.local.active ? "New game" : "Start", PX + 300, y, 90)) {
+        bool server = app.net.connected() && app.st.pid && !local_view();
+        y = section(server ? "PLAY AGAINST STOCKFISH (ON SERVER)" : "PLAY AGAINST STOCKFISH (OFFLINE)", y);
+        text("Lv", PX, y + 5, 15, MUTED);
+        if (button("-", PX + 26, y, 26)) ai_level = std::max(1, ai_level - 1);
+        text(std::to_string(ai_level), PX + 60, y + 4, 17);
+        if (button("+", PX + 76, y, 26)) ai_level = std::min(8, ai_level + 1);
+        if (server) {
+            static const char *colors[] = {"white", "black", "random"};
+            static const int mins[] = {0, 1, 3, 5, 10};
+            if (button(colors[ai_color], PX + 110, y, 76)) ai_color = (ai_color + 1) % 3;
+            if (button(ai_assisted ? "assisted" : "challenge", PX + 192, y, 94)) ai_assisted = !ai_assisted;
+            if (button(ai_minutes ? std::to_string(ai_minutes) + " min" : "no clock", PX + 292, y, 84)) {
+                int i = 0;
+                while (mins[i] != ai_minutes) ++i;
+                ai_minutes = mins[(i + 1) % 5];
+            }
+            if (button("Start", PX + 382, y, 110)) {
+                replay_mode = false;
+                app.analysis.clear();
+                app.submit("train " + std::to_string(ai_level) + " " + colors[ai_color] + " " +
+                           (ai_assisted ? "assisted" : "challenge") + " " + std::to_string(ai_minutes));
+            }
+            return y + 44;
+        }
+        if (button(ai_black ? "black" : "white", PX + 110, y, 76)) ai_black = !ai_black;
+        if (button(app.local.active ? "New game" : "Start", PX + 192, y, 94)) {
             replay_mode = false;
             app.analysis.clear();
             app.submit("ai " + std::to_string(ai_level) + (ai_black ? " black" : " white"));
         }
-        if (app.local.active && button("Stop", PX + 400, y, 90)) app.submit("ai off");
+        if (app.local.active) {
+            if (button(app.hint_pending() ? "Thinking..." : "Hint", PX + 292, y, 84, 30, !app.hint_pending()))
+                app.submit("hint");
+            if (button("Stop", PX + 382, y, 110)) app.submit("ai off");
+        }
         return y + 44;
     }
 
@@ -560,7 +587,7 @@ private:
         if (button("Refresh", PX + PW - 90, y - 26, 90, 24)) app.submit("rooms");
         int shown = 0;
         for (const auto &r : app.st.rooms) {
-            if (shown == 5) break;
+            if (shown == 3) break;
             std::uint64_t rid = r.value("rid", std::uint64_t(0));
             bool priv = r.value("is_private", false);
             string line = "#" + std::to_string(rid) + "  " + r.value("name", string()) + "  " +
@@ -607,9 +634,13 @@ private:
             if (button("Find opponent", PX + 78, y, 140)) app.submit("quick " + std::to_string(mm_minutes));
         } else {
             text("Searching...", PX + 84, y + 5, 15, ACCENT);
-            if (button("Cancel", PX + 200, y, 90)) app.submit("cancelmm");
+            if (button("Cancel", PX + 196, y, 80)) app.submit("cancelmm");
         }
+        field(f_watch, PX + 300, y, 84);
+        if (button("Watch", PX + 392, y, 100, 30, !to_utf8(f_watch.text).empty()))
+            app.submit("spectate " + to_utf8(f_watch.text));
         y += 44;
+        y = panel_ai(y);
         panel_finished(y);
     }
 
@@ -639,8 +670,11 @@ private:
                                          : "Analyze",
                    x, y, 150, 30, !app.analyzer.active()))
             app.submit("analyze 10");
+        if (app.analyzer.active())
+            text(app.server_analysis ? "by server" : "local engine", x + 4, y + 32, 12, MUTED);
         x += 158;
-        bool direct = app.st.last_finished && !app.st.last_finished->rid && !app.st.rid;
+        bool direct = app.st.last_finished && !app.st.last_finished->rid && !app.st.rid &&
+                      app.st.last_finished->training.is_null();
         if (direct && app.net.connected() && !(app.st.game && !app.st.game->finished())) {
             if (button("Rematch", x, y, 90)) app.submit("rematch");
         }
@@ -668,7 +702,13 @@ private:
         Role r = app.st.my_role();
         string who = r == Role::WHITE ? "You play white" : r == Role::BLACK ? "You play black" : "Spectating";
         string turn = g.finished() ? "finished" : (g.white_turn() ? "white to move" : "black to move");
-        y = section("GAME #" + std::to_string(g.gid) + (g.training.is_null() ? "" : "  (training)"), y);
+        bool training = g.training.is_object();
+        bool assisted = training && g.training.value("mode", string()) == "assisted";
+        string title = "GAME #" + std::to_string(g.gid);
+        if (training)
+            title += "  vs STOCKFISH ON SERVER  ·  " + g.training.value("mode", string()) + "  ·  skill " +
+                     g.training.value("difficulty", json(0)).dump();
+        y = section(title, y);
         text(who + "   ·   " + turn + "   ·   rev " + std::to_string(g.revision), PX, y, 15);
         y += 28;
         bool playing = (r == Role::WHITE || r == Role::BLACK) && !g.finished();
@@ -676,6 +716,24 @@ private:
             float x = PX;
             if (button("Resign", x, y, 90)) app.submit("resign");
             x += 96;
+            if (training) {
+                bool can = assisted && app.st.my_turn();
+                if (button(app.hint_pending() ? "Thinking..." : "Hint", x, y, 90, 30, can && !app.hint_pending()))
+                    app.submit("hint");
+                x += 96;
+                if (button(app.eval_pending() ? "Thinking..." : "Evaluate", x, y, 100, 30, can && !app.eval_pending()))
+                    app.submit("eval");
+                x += 106;
+                if (button("Undo", x, y, 80, 30, assisted)) app.submit("undo");
+                x += 86;
+                if (button("Flip", x, y, 60)) user_flip = !user_flip;
+                y += 38;
+                if (!assisted) text("Challenge mode: no hints, evaluation or undo", PX, y, 14, MUTED);
+                else if (!app.eval_text.empty()) text("Evaluation (white's view): " + app.eval_text, PX, y, 14, ACCENT);
+                else if (!app.st.my_turn()) text("Stockfish is thinking...", PX, y, 14, MUTED);
+                y += 24;
+                return y;
+            }
             bool offered = !g.draw_offer.is_null();
             bool offered_by_me = offered && app.st.pid && g.draw_offer.is_number() &&
                                  g.draw_offer.get<std::uint64_t>() == *app.st.pid;
@@ -687,8 +745,6 @@ private:
                 if (button(offered_by_me ? "Draw offered" : "Offer draw", x, y, 110, 30, !offered)) app.submit("draw");
                 x += 116;
             }
-            if (button(app.hint_req ? "Thinking..." : "Hint", x, y, 90, 30, !app.hint_req)) app.submit("hint");
-            x += 96;
             if (button("Flip", x, y, 60)) user_flip = !user_flip;
             y += 38;
             if (app.st.premove)
@@ -772,6 +828,19 @@ private:
             }
             if (me_seated && button(me_ready ? "Not ready" : "Ready", x, y, 100, 30, true, !me_ready))
                 app.submit(me_ready ? "ready 0" : "ready 1");
+            if (i_own && mode != "arena") {
+                // casual -> manual -> rotation; arena is permanent (server rule), so it asks first
+                static const std::map<string, string> next_mode{
+                    {"casual", "manual"}, {"manual", "rotation"}, {"rotation", "casual"}};
+                auto it = next_mode.find(mode);
+                if (it != next_mode.end() && button("Mode: " + it->second, PX + PW - 230, y, 120))
+                    app.submit("mode " + it->second);
+                if (button(arena_confirm ? "Confirm arena?" : "Make arena", PX + PW - 104, y, 104, 30, true,
+                           arena_confirm)) {
+                    if (arena_confirm) app.submit("mode arena");
+                    arena_confirm = !arena_confirm;
+                }
+            }
             y += 40;
         }
         if (i_own && !join_requests.empty()) {
@@ -936,6 +1005,8 @@ int Gui::run() {
     f_name.text = U(app.opt.name);
     f_name.placeholder = "your name";
     f_room.placeholder = "room name";
+    f_watch.placeholder = "player pid";
+    f_watch.numeric = true;
     f_input.placeholder = "chat in room, or /command  (e.g. /help)";
     f_input.max_len = 1000;
 

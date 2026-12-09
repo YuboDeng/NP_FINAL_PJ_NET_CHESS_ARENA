@@ -116,6 +116,13 @@ public:
                SearchLimit lim);
     // Feed engine results; returns true when the whole game is done.
     bool on_result(Engine &engine, const EngineResult &r);
+
+    // External mode (evaluations come from the server): begin, then for each
+    // next_index() position feed the white-POV score and best move until !active().
+    bool begin(const std::string &start_fen, const std::vector<std::string> &moves);
+    std::size_t next_index() const { return evals_.size(); }
+    void feed(int white_cp, const std::string &best);
+    void stop() { active_ = false; waiting_ = 0; }
     bool active() const { return active_; }
     int progress() const { return static_cast<int>(evals_.size()); }
     int total() const { return static_cast<int>(moves_.size()) + 1; }
@@ -132,6 +139,7 @@ private:
     SearchLimit lim_;
     std::uint64_t waiting_ = 0;
     void next(Engine &engine);
+    void skip_final();   // positions that are already over need no search
 };
 
 }  // namespace ncc

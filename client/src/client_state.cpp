@@ -228,7 +228,7 @@ void ClientState::on_history(const json &m, Update &u) {
         g.start_fen = START_FEN;
         g.moves = moves;
         g.moves_complete = b->getFen() == g.board.getFen() || g.finished();
-        if (!moves.empty()) g.last_move = moves.back();
+        g.last_move = moves.empty() ? std::string() : moves.back();
     };
     if (game && game->gid == *gid) apply_to(*game);
     if (last_finished && last_finished->gid == *gid) apply_to(*last_finished);
@@ -263,6 +263,9 @@ Update ClientState::apply(const json &msg, Clock::time_point now) {
         rooms = msg.value("rooms", json::array());
     } else if (type == "create_room" || type == "join_room") {
         if (auto r = opt_u64(msg, "rid")) rid = r;  // room_state is broadcast by the server
+    } else if (type == "spectate_player") {
+        if (msg.value("pending", false)) u.notes.push_back("the room is private: join request sent to its owner");
+        else if (auto r = opt_u64(msg, "rid")) rid = r;
     } else if (type == "leave_room") {
         rid.reset();
         room = nullptr;

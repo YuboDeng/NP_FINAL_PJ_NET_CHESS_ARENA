@@ -61,7 +61,11 @@ public:
     void shutdown();
 
     bool idle() const;
-    bool busy_engine() const { return analyzer.active() || local.req || bot_req || hint_req; }
+    bool busy_engine() const {
+        return analyzer.active() || local.req || bot_req || hint_req || eval_req || hint_pending() || srv_eval_job;
+    }
+    bool hint_pending() const { return hint_req || srv_hint_ack || srv_hint_job; }
+    bool eval_pending() const { return eval_req || srv_eval_ack || srv_eval_job; }
 
     Options opt;
     NetClient net;
@@ -92,8 +96,15 @@ public:
     bool live_eval = false;
     std::uint64_t eval_req = 0;
 
+    // server-side Stockfish jobs (training hints/evaluation, post-game analysis)
+    std::optional<std::uint64_t> srv_hint_job, srv_eval_job, srv_analysis_job;
+    bool srv_hint_ack = false, srv_eval_ack = false;   // request sent, waiting for the job id
+    bool server_analysis = false;
+    std::uint64_t srv_analysis_gid = 0;
+
     // last results, for the GUI
-    std::string hint_move;            // UCI of the last hint (valid while revision == hint_rev)
+    std::string hint_move;            // UCI of the last hint
+    std::string hint_fen;             // position the hint is for (shown only while it is current)
     std::string eval_text;            // last evaluation text (white POV)
     std::vector<Analyzer::MoveReport> analysis;
 
@@ -121,6 +132,13 @@ public:
     void show_replay();
     bool engine_ok();
     std::uint64_t parse_u64(const std::string &s, bool &ok);
+
+    std::optional<chess::Board> current_board() const;
+    bool training_assisted() const;
+    bool local_view_active() const;
+    void handle_server_ai(const json &m, const std::string &type);
+    void next_server_analysis();
+    void report_analysis();
 };
 
 }  // namespace ncc

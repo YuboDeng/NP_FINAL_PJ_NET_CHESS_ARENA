@@ -150,6 +150,7 @@ void App::handle_server(const json &m) {
         note(type + " " + m.dump());
     }
     if (type == "get_matchmaking_state") note("matchmaking: " + m.dump());
+    handle_server_ai(m, type);
 
     after_update(u);
     if (on_message) on_message(m);
@@ -227,21 +228,10 @@ void App::maybe_eval() {
 }
 
 void App::handle_engine(const EngineResult &r) {
-    if (analyzer.active()) {
-        if (analyzer.on_result(engine, r)) {
-            out("analysis done:");
-            analysis = analyzer.report();
-            for (const auto &m : analysis) {
-                std::ostringstream os;
-                os << "  " << (m.ply + 1) / 2 << (m.ply % 2 ? ". " : "... ") << m.san << "  eval "
-                   << m.eval_after / 100.0;
-                if (!m.label.empty()) os << "  " << m.label << " (-" << m.loss << "cp, best " << m.best << ")";
-                out(os.str());
-            }
-            out(analyzer.summary());
-        } else if (analyzer.active() && analyzer.progress() % 10 == 0) {
+    if (analyzer.active() && !server_analysis) {
+        if (analyzer.on_result(engine, r)) report_analysis();
+        else if (analyzer.active() && analyzer.progress() % 10 == 0)
             note("analyzing " + std::to_string(analyzer.progress()) + "/" + std::to_string(analyzer.total()));
-        }
         return;
     }
     if (r.id == local.req && local.active) {
@@ -263,23 +253,27 @@ void App::handle_engine(const EngineResult &r) {
     }
     if (r.id == hint_req) {
         hint_req = 0;
-        if (!st.game || st.game->revision != hint_rev) { note("hint is stale (position changed)"); return; }
-        bool wtm = st.game->white_turn();
+        auto b = current_board();
+        if (!b || b->getFen() != hint_fen) { note("hint is stale (position changed)"); hint_fen.clear(); return; }
+        bool wtm = b->sideToMove() == chess::Color::WHITE;
         string pv;
-        chess::Board b = st.game->board;
+        chess::Board pb = *b;
         for (std::size_t i = 0; i < r.info.pv.size() && i < 6; ++i) {
-            pv += to_san(b, r.info.pv[i]) + " ";
-            if (!apply_uci(b, r.info.pv[i])) break;
+            pv += to_san(pb, r.info.pv[i]) + " ";
+            if (!apply_uci(pb, r.info.pv[i])) break;
         }
         hint_move = r.bestmove;
-        note("hint: " + to_san(st.game->board, r.bestmove) + " (" + r.bestmove + ")  eval " +
-             score_text(r.info, wtm) + "  depth " + std::to_string(r.info.depth) + "  pv " + pv);
+        note("hint: " + to_san(*b, r.bestmove) + " (" + r.bestmove + ")  eval " + score_text(r.info, wtm) +
+             "  depth " + std::to_string(r.info.depth) + "  pv " + pv + " [local engine]");
         return;
     }
-    if (r.id == eval_req && st.game) {
+    if (r.id == eval_req) {
         eval_req = 0;
-        eval_text = score_text(r.info, st.game->white_turn());
-        note("eval " + score_text(r.info, st.game->white_turn()) + " (depth " + std::to_string(r.info.depth) + ")");
+        auto b = current_board();
+        if (!b) return;
+        bool wtm = b->sideToMove() == chess::Color::WHITE;
+        eval_text = score_text(r.info, wtm);
+        note("eval " + eval_text + " (depth " + std::to_string(r.info.depth) + ") [local engine]");
     }
 }
 
@@ -335,7 +329,12 @@ void App::print_help() {
   resign   draw   accept   decline   claim [uci]   rematch   rematch yes|no
   board    clock   history   chat <text>   raw <json>
   replay [n|next|prev|first|last]
-  hint     eval on|off      bot <1-8>|off   analyze [depth]
+  train [level 1-8] [white|black|random] [assisted|challenge] [minutes 0|1|3|5|10]
+                             game against the server's Stockfish
+  hint   eval   undo   cancel   (assisted training: done by the server; offline/spectating: local engine)
+  analyze [local|stop]       after a game: server analysis for its players, else local Stockfish
+  spectate <pid>             watch a player's room game      mode <casual|manual|arena|rotation>  (room owner)
+  eval on|off   bot <1-8>|off   (local engine)
   ai [level 1-8] [white|black]    ai off     (offline game vs Stockfish, no server needed)
   wait <type> [ms]   sleep <ms>   json on|off   boardprint on|off   help   quit)");
 }
@@ -448,30 +447,96 @@ void App::handle_line(const string &raw) {
             }
         }
         show_replay();
-    } else if (cmd == "hint") {
-        if (!st.game) { note("no game"); return; }
+    } else if (cmd == "hint" || (cmd == "eval" && a.empty())) {
+        bool hint = cmd == "hint";
+        auto b = current_board();
+        if (!b) { note("no game"); return; }
+        if (hint) hint_move.clear();
+        if (!local.active && st.game && !st.game->finished() && st.my_role() != Role::SPECTATOR &&
+            st.my_role() != Role::NONE) {
+            // A player in a live server game: only the server may help (assisted training).
+            if (!training_assisted()) {
+                note(string(hint ? "hints" : "evaluation") + " are only available in assisted training games");
+                return;
+            }
+            hint_fen = b->getFen();
+            (hint ? srv_hint_ack : srv_eval_ack) = true;
+            send({{"type", hint ? "request_hint" : "request_evaluation"}, {"gid", st.game->gid},
+                  {"revision", st.game->revision}});
+            note(hint ? "asking the server for a hint..." : "asking the server for an evaluation...");
+            return;
+        }
+        // Offline game, spectating or a finished game: local engine.
         if (!engine_ok()) return;
         engine.set_option("Skill Level", "20");
         SearchLimit lim;
-        lim.movetime_ms = a.empty() ? 1000 : std::stoi(a[0]);
-        hint_rev = st.game->revision;
-        hint_req = engine.go(st.game->board.getFen(), {}, lim);
+        lim.movetime_ms = 1000;
+        hint_fen = b->getFen();
+        if (hint) hint_req = engine.go(hint_fen, {}, lim);
+        else eval_req = engine.go(hint_fen, {}, lim);
         note("thinking...");
     } else if (cmd == "eval") {
-        live_eval = !a.empty() && a[0] == "on";
+        live_eval = a[0] == "on";
         if (live_eval && engine_ok()) { engine.set_option("Skill Level", "20"); maybe_eval(); }
+    } else if (cmd == "cancel") {
+        if (srv_hint_job) send({{"type", "cancel_assistance"}, {"job_id", *srv_hint_job}});
+        else if (srv_eval_job) send({{"type", "cancel_assistance"}, {"job_id", *srv_eval_job}});
+        else note("nothing to cancel");
+    } else if (cmd == "undo") {
+        if (!st.game) { note("no game"); return; }
+        send({{"type", "undo_move"}, {"gid", st.game->gid}, {"revision", st.game->revision}});
+    } else if (cmd == "train") {
+        // Game against the server's Stockfish. Level 1-8 maps to Skill Level like the local engine.
+        static const int skill[] = {0, 3, 6, 9, 12, 15, 18, 20};
+        int level = a.size() > 0 ? std::clamp(std::stoi(a[0]), 1, 8) : 3;
+        string color = a.size() > 1 ? a[1] : "white";
+        string mode = a.size() > 2 ? a[2] : "assisted";
+        int minutes = a.size() > 3 ? std::stoi(a[3]) : 0;
+        send({{"type", "create_training_game"}, {"mode", mode}, {"color", color}, {"minutes", minutes},
+              {"difficulty", skill[level - 1]}});
+    } else if (cmd == "spectate") {
+        if (a.empty()) { note("usage: spectate <pid>"); return; }
+        send({{"type", "spectate_player"}, {"pid", parse_u64(a[0], ok)}});
+    } else if (cmd == "mode") {
+        if (a.empty()) { note("usage: mode casual|manual|arena|rotation"); return; }
+        send({{"type", "change_room_mode"}, {"mode", a[0]}});
     } else if (cmd == "bot") {
         if (a.empty() || a[0] == "off") { bot_level = 0; note("bot off"); }
         else { bot_level = std::clamp(std::stoi(a[0]), 1, 8); note("bot on, level " + std::to_string(bot_level)); maybe_bot(); }
     } else if (cmd == "analyze") {
-        if (!engine_ok()) return;
+        if (!a.empty() && a[0] == "stop") {
+            if (server_analysis && srv_analysis_job)
+                send({{"type", "cancel_post_game_analysis"}, {"job_id", *srv_analysis_job}});
+            analyzer.stop();
+            server_analysis = false;
+            note("analysis stopped");
+            return;
+        }
         load_replay();
         if (!replay.loaded) return;
+        if (replay.moves.empty()) { note("no moves to analyze"); return; }
+        analysis.clear();
+        // Prefer the server: it analyses finished games for the players of that game.
+        bool local_only = !a.empty() && a[0] == "local";
+        const GameView *g = st.last_finished ? &*st.last_finished : nullptr;
+        if (!local_only && g && net.connected() && st.pid && (g->white == st.pid || g->black == st.pid) &&
+            g->moves == replay.moves && !local_view_active()) {
+            if (!analyzer.begin(replay.start_fen, replay.moves)) { note("cannot analyze this game"); return; }
+            server_analysis = true;
+            srv_analysis_gid = g->gid;
+            note("server analysis of " + std::to_string(replay.moves.size()) + " plies (about 1.5 s per position)");
+            next_server_analysis();
+            return;
+        }
+        server_analysis = false;
+        if (!engine_ok()) return;
         engine.set_option("Skill Level", "20");
         SearchLimit lim;
-        lim.depth = a.empty() ? 12 : std::stoi(a[0]);
+        lim.depth = (a.empty() || local_only) ? 12 : std::stoi(a[0]);
         if (!analyzer.start(engine, replay.start_fen, replay.moves, lim)) note("cannot analyze this game");
-        else note("analyzing " + std::to_string(replay.moves.size()) + " plies at depth " + std::to_string(lim.depth));
+        else if (!analyzer.active()) report_analysis();
+        else note("analyzing " + std::to_string(replay.moves.size()) + " plies at depth " + std::to_string(lim.depth) +
+                  " [local engine]");
     } else if (cmd == "ai") {
         if (!a.empty() && a[0] == "off") { local.active = false; engine.cancel(); note("local game stopped"); return; }
         if (!engine_ok()) return;
@@ -602,6 +667,140 @@ bool App::step(int timeout_ms, int extra_fd, bool *extra_ready) {
 void App::shutdown() {
     engine.quit();
     net.close();
+}
+
+// ------------------------------------------------------------ server AI (Stockfish on the server)
+
+std::optional<chess::Board> App::current_board() const {
+    if (local.active || (!local.moves.empty() && !st.game)) return local.board;
+    if (st.game) return st.game->board;
+    return std::nullopt;
+}
+
+bool App::training_assisted() const {
+    return st.game && st.game->training.is_object() && st.game->training.value("mode", string()) == "assisted";
+}
+
+bool App::local_view_active() const { return local.active || (!local.moves.empty() && !st.game); }
+
+// Server scores are already from white's point of view.
+static int score_white_cp(const json &score) {
+    std::int64_t v = score.value("value", std::int64_t{0});
+    if (score.value("type", string()) == "mate") return v > 0 ? 10000 - static_cast<int>(v) : -10000 - static_cast<int>(v);
+    return static_cast<int>(v);
+}
+
+static string score_str(const json &score) {
+    if (!score.is_object()) return "?";
+    char buf[48];
+    std::int64_t v = score.value("value", std::int64_t{0});
+    if (score.value("type", string()) == "mate") std::snprintf(buf, sizeof buf, "#%lld", static_cast<long long>(v));
+    else std::snprintf(buf, sizeof buf, "%+.2f", v / 100.0);
+    string s = buf;
+    string bound = score.value("bound", string("exact"));
+    if (bound == "lowerbound") s = ">=" + s;
+    if (bound == "upperbound") s = "<=" + s;
+    return s;
+}
+
+void App::next_server_analysis() {
+    if (!analyzer.active()) { server_analysis = false; report_analysis(); return; }
+    srv_analysis_job.reset();
+    send({{"type", "request_post_game_analysis"}, {"gid", srv_analysis_gid}, {"ply", analyzer.next_index()}});
+}
+
+void App::report_analysis() {
+    out("analysis done:");
+    analysis = analyzer.report();
+    for (const auto &m : analysis) {
+        std::ostringstream os;
+        os << "  " << (m.ply + 1) / 2 << (m.ply % 2 ? ". " : "... ") << m.san << "  eval " << m.eval_after / 100.0;
+        if (!m.label.empty()) os << "  " << m.label << " (-" << m.loss << "cp, best " << m.best << ")";
+        out(os.str());
+    }
+    out(analyzer.summary());
+}
+
+void App::handle_server_ai(const json &m, const string &type) {
+    bool ok = m.value("success", false);
+    auto job = m.contains("job_id") && m["job_id"].is_number_unsigned()
+                   ? std::optional<std::uint64_t>(m["job_id"].get<std::uint64_t>())
+                   : std::nullopt;
+
+    if (type == "request_hint" || type == "request_evaluation") {
+        bool hint = type == "request_hint";
+        (hint ? srv_hint_ack : srv_eval_ack) = false;
+        if (ok || m.value("error", string()) == "assistance_already_pending") (hint ? srv_hint_job : srv_eval_job) = job;
+    } else if (type == "hint_result" || type == "evaluation_result") {
+        bool hint = type == "hint_result";
+        auto &mine = hint ? srv_hint_job : srv_eval_job;
+        if (!job || mine != job) return;
+        mine.reset();
+        bool current = st.game && st.game->gid == m.value("gid", std::uint64_t(-1)) &&
+                       st.game->revision == m.value("revision", std::uint64_t(-1));
+        if (!ok) {
+            note(string(hint ? "hint" : "evaluation") + " " + m.value("status", string("failed")) + ": " +
+                 m.value("error", string()));
+            return;
+        }
+        if (!current) { note("server result is stale (position changed)"); return; }
+        const json info = m.value("info", json());
+        string sc = info.is_object() ? score_str(info.value("score", json())) : "?";
+        if (hint) {
+            hint_move = m.value("bestmove", string());
+            hint_fen = st.game->board.getFen();
+            note("hint: " + to_san(st.game->board, hint_move) + " (" + hint_move + ")  eval " + sc + " [server]");
+        } else {
+            eval_text = sc;
+            note("eval " + sc + (info.is_object() ? " (depth " + info.value("depth", json(0)).dump() + ")" : "") +
+                 " [server]");
+        }
+    } else if (type == "cancel_assistance" && ok) {
+        note("assistance cancelled");
+    } else if (type == "undo_move" && ok) {
+        hint_move.clear();
+        note("move undone");
+    } else if (type == "create_training_game" && ok) {
+        note("training game against the server's Stockfish started");
+    } else if (type == "request_post_game_analysis") {
+        if (!server_analysis) return;
+        if (ok) { srv_analysis_job = job; return; }
+        string err = m.value("error", string());
+        if (err == "analysis_already_pending" && job) {  // a job from before is still running; wait for it
+            srv_analysis_job = job;
+            return;
+        }
+        note("server analysis unavailable (" + err + "), using the local engine");
+        server_analysis = false;
+        analyzer.stop();
+        submit("analyze local");
+    } else if (type == "post_game_analysis_result") {
+        if (!server_analysis || !job || srv_analysis_job != job) return;
+        srv_analysis_job.reset();
+        if (!ok) {
+            if (m.value("status", string()) == "cancelled") return;
+            note("server analysis failed (" + m.value("error", string()) + "), using the local engine");
+            server_analysis = false;
+            analyzer.stop();
+            submit("analyze local");
+            return;
+        }
+        if (m.value("ply", std::size_t(-1)) != analyzer.next_index()) { next_server_analysis(); return; }
+        const json info = m.value("info", json());
+        int cp = info.is_object() && info.value("score", json()).is_object() ? score_white_cp(info["score"]) : 0;
+        analyzer.feed(cp, m.value("bestmove", json()).is_string() ? m["bestmove"].get<string>() : string());
+        if (analyzer.active() && analyzer.progress() % 10 == 0)
+            note("analyzing " + std::to_string(analyzer.progress()) + "/" + std::to_string(analyzer.total()) +
+                 " [server]");
+        next_server_analysis();
+    } else if (type == "game_started") {
+        hint_move.clear();
+        hint_fen.clear();
+        srv_hint_job.reset();
+        srv_eval_job.reset();
+        srv_hint_ack = srv_eval_ack = false;
+        eval_text.clear();
+    }
 }
 
 }  // namespace ncc

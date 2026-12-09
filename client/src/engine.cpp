@@ -307,8 +307,7 @@ std::string score_text(const EngineInfo &info, bool white_to_move) {
 
 // ---------------------------------------------------------------- Analyzer
 
-bool Analyzer::start(Engine &engine, const std::string &start_fen, const std::vector<std::string> &moves,
-                     SearchLimit lim) {
+bool Analyzer::begin(const std::string &start_fen, const std::vector<std::string> &moves) {
     chess::Board b;
     if (!b.setFen(start_fen)) return false;
     fens_.clear();
@@ -321,31 +320,43 @@ bool Analyzer::start(Engine &engine, const std::string &start_fen, const std::ve
     moves_ = moves;
     evals_.clear();
     best_.clear();
-    lim_ = lim;
+    waiting_ = 0;
     active_ = true;
+    skip_final();
+    return true;
+}
+
+void Analyzer::skip_final() {
+    while (evals_.size() < fens_.size()) {
+        chess::Board b;
+        b.setFen(fens_[evals_.size()]);
+        auto over = local_game_over(b);
+        if (over.first.empty()) return;
+        evals_.push_back(over.first == "draw" ? 0 : (over.first == "white_win" ? 10000 : -10000));
+        best_.push_back("");
+    }
+    active_ = false;
+}
+
+void Analyzer::feed(int white_cp, const std::string &best) {
+    if (!active_) return;
+    evals_.push_back(white_cp);
+    best_.push_back(best);
+    skip_final();
+}
+
+bool Analyzer::start(Engine &engine, const std::string &start_fen, const std::vector<std::string> &moves,
+                     SearchLimit lim) {
+    if (!begin(start_fen, moves)) return false;
+    lim_ = lim;
     if (!engine.busy()) engine.new_game();
     next(engine);
     return true;
 }
 
 void Analyzer::next(Engine &engine) {
-    std::size_t i = evals_.size();
-    if (i >= fens_.size()) {
-        active_ = false;
-        return;
-    }
-    chess::Board b;
-    b.setFen(fens_[i]);
-    auto over = local_game_over(b);
-    if (!over.first.empty()) {
-        // No search needed in a final position.
-        int v = over.first == "draw" ? 0 : (over.first == "white_win" ? 10000 : -10000);
-        evals_.push_back(v);
-        best_.push_back("");
-        next(engine);
-        return;
-    }
-    waiting_ = engine.go(fens_[i], {}, lim_);
+    if (!active_) return;
+    waiting_ = engine.go(fens_[evals_.size()], {}, lim_);
 }
 
 bool Analyzer::on_result(Engine &engine, const EngineResult &r) {
@@ -353,8 +364,7 @@ bool Analyzer::on_result(Engine &engine, const EngineResult &r) {
     chess::Board b;
     b.setFen(fens_[evals_.size()]);
     bool wtm = b.sideToMove() == chess::Color::WHITE;
-    evals_.push_back(white_cp(r.info, wtm));
-    best_.push_back(r.bestmove);
+    feed(white_cp(r.info, wtm), r.bestmove);
     next(engine);
     return !active_;
 }

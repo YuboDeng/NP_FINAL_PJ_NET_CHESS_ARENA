@@ -3,7 +3,8 @@
 
 usage: (server running)  python3 tests/online_test.py [--port 8080] [--skip-bot]
 Covers: login, room create/join, seats, spectator, premove, sync, checkmate,
-chat, replay, Stockfish analysis, hint, bot vs bot via matchmaking, reconnect.
+chat, replay, Stockfish analysis, training game against the server's Stockfish
+(hint, evaluation, undo, post-game analysis), bot vs bot via matchmaking, reconnect.
 """
 import argparse
 import os
@@ -127,8 +128,8 @@ def room_game(port):
         ok("chat reaches spectator")
 
         white.cmd("hint")
-        white.expect(r"hint: \S+ \([a-h][1-8][a-h][1-8]")
-        ok("hint from Stockfish")
+        white.expect(r"only available in assisted training")
+        ok("no hints in a game against a person")
 
         white.cmd("g2g4")
         black.expect(r"move g4")
@@ -172,6 +173,38 @@ def bot_match(port):
         e.close()
 
 
+def training(port):
+    t = Cli("train", port)
+    try:
+        t.expect(r"logged in")
+        t.cmd("train 2 white assisted 0")
+        t.expect(r"training game against the server's Stockfish started")
+        t.cmd("e2e4")
+        t.expect(r"move e4")
+        t.expect(r"move \S+ \((?!e2e4)[a-h][1-8][a-h][1-8]", timeout=10)
+        ok("server Stockfish answered in a training game")
+        t.cmd("hint")
+        t.expect(r"hint: \S+ \([a-h][1-8][a-h][1-8][qrbn]?\)  eval \S+ \[server\]", timeout=10)
+        t.cmd("eval")
+        t.expect(r"eval \S+ \(depth \d+\) \[server\]", timeout=10)
+        ok("hint and evaluation from the server")
+        t.cmd("undo")
+        t.expect(r"move undone")
+        t.expect(r"history: 0 plies")
+        ok("undo back to the start position")
+        t.cmd("d2d4")
+        t.expect(r"move d4")
+        t.expect(r"move \S+ \((?!d2d4)[a-h][1-8][a-h][1-8]", timeout=10)
+        t.cmd("resign")
+        t.expect(r"over: black_win \(resignation\)")
+        t.cmd("analyze")
+        t.expect(r"server analysis of 2 plies")
+        t.expect(r"analysis done", timeout=20)
+        ok("post-game analysis by the server")
+    finally:
+        t.close()
+
+
 def reconnect(port):
     f = Cli("recon", port)
     try:
@@ -193,7 +226,7 @@ def main():
     args = ap.parse_args()
     if not os.path.exists(CLIENT):
         sys.exit("build the client first: make build")
-    tests = [room_game, reconnect] + ([] if args.skip_bot else [bot_match])
+    tests = [room_game, training, reconnect] + ([] if args.skip_bot else [bot_match])
     failed = 0
     for t in tests:
         try:
