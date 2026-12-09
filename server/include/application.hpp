@@ -36,6 +36,8 @@ class application : public tcp_serv {
         const std::string &type,
         const json &request
     );
+    json handle_list_players();
+    json handle_resume(connid id, const json &request);
 
     // room handlers
     json handle_create_room(const session &s, const json &request);

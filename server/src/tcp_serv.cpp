@@ -148,7 +148,10 @@ void tcp_serv::run() {
 
         handle_tick();
 
-        if (n == 0) continue;
+        if (n == 0) {
+            check_heartbeat_timeout();
+            continue;
+        }
 
         for (auto &[id, conn] : connections) {
             if (conn.closing) continue;
@@ -165,6 +168,8 @@ void tcp_serv::run() {
         }
 
         if (FD_ISSET(listenfd, &rset)) accept_connections();
+        
+        check_heartbeat_timeout();
     }
 }
 
@@ -342,5 +347,25 @@ void tcp_serv::cleanup_connections() {
         it = connections.erase(it);
 
         handle_disconnect(id);
+    }
+}
+
+void tcp_serv::mark_activity(connid id) {
+    auto it = connections.find(id);
+
+    if (it == connections.end()) return;
+
+    if (it->second.closing) return;
+
+    it->second.last_seen = std::chrono::steady_clock::now();
+}
+
+void tcp_serv::check_heartbeat_timeout() {
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto &[id, conn] : connections) {
+        if (conn.closing) continue;
+
+        if (now - conn.last_seen >= heartbeat_timeout) request_disconnect(id);
     }
 }

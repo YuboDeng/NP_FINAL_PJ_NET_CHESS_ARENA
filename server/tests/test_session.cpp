@@ -12,6 +12,59 @@
 
 using namespace std::chrono_literals;
 
+void test_resume_token() {
+    session_manager sm;
+
+    auto pid = sm.guest_login(10, "Alice");
+    assert(pid);
+
+    auto original = sm.get_session_by_pid(*pid);
+    assert(original);
+
+    std::string token = original->resume_token;
+    assert(token.size() == 64);
+
+    // reject resume while online
+    assert(!sm.resume(20, token));
+
+    // disconnect
+    assert(sm.disconnect(10) == pid);
+
+    // invalid token
+    assert(!sm.resume(20, "invalid"));
+
+    // successful resume
+    auto recovered = sm.resume(20, token);
+
+    assert(recovered);
+    assert(recovered->pid == *pid);
+    assert(recovered->cid == 20);
+    assert(!recovered->disconnected_at);
+
+    // token rotation
+    assert(recovered->resume_token != token);
+
+    // old connection cannot affect new session
+    assert(!sm.disconnect(10));
+
+    assert(sm.disconnect(20) == pid);
+
+    // old token is invalid
+    assert(!sm.resume(30, token));
+
+    // new token is valid
+    assert(sm.resume(30, recovered->resume_token));
+
+    // logout invalidates session
+    auto current = sm.get_session_by_cid(30);
+
+    assert(current);
+    assert(sm.logout(30) == pid);
+    assert(!sm.resume(40, current->resume_token));
+
+    std::cout << "[PASS] Resume Token\n";
+}
+
 void test_login() {
     session_manager sm;
     auto r = sm.login(10, 100, "Alice");
@@ -193,6 +246,8 @@ void test_expiration() {
     auto recovered = sm.login(40, 100, "Alice");
     assert(recovered && recovered->pid != earlier->pid && !recovered->old_cid);
     assert(sm.logout(30) == online->pid);
+    assert(!sm.resume(40, a->resume_token));
+    assert(!sm.resume(40, b->resume_token));
     std::cout << "[PASS] Deferred Expiration, Order & Reconnection Deadline\n";
 }
 
@@ -211,7 +266,8 @@ int main(int argc, char *argv[]) {
     test_lookup();
     test_snapshots();
     test_removal();
+    test_resume_token();
     if (slow) test_expiration();
     else std::cout << "[SKIP] Expiration (enable with --expiration)\n";
-    std::cout << "\nResult: " << (slow ? "10/10" : "9/9") << " test groups passed\n";
+    std::cout << "\nResult: " << (slow ? "11/11" : "10/10") << " test groups passed\n";
 }

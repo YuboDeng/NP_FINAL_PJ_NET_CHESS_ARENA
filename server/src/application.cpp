@@ -12,8 +12,15 @@ void application::handle_msg(connid id, const std::string &msg) {
     try {
         json request = protocol::parse_msg(msg);
         std::string type = request.at("type").get<std::string>();
-
-        if (type == "guest_login") response = handle_guest_login(id, request);
+        
+        if (type == "ping") {
+            response = {
+                {"type", "pong"},
+                {"success", true}
+            };
+        }
+        else if (type == "guest_login") response = handle_guest_login(id, request);
+        else if (type == "resume") response = handle_resume(id, request);
         else {
             // req authenciation
             auto s = sessions.get_session_by_cid(id);
@@ -36,6 +43,7 @@ void application::handle_msg(connid id, const std::string &msg) {
             {"error", "invalid_request"}
         };
     }
+    if (response.value("success", false)) mark_activity(id);
 
     prepare_msg(id, protocol::format_msg(response));
 }
@@ -122,10 +130,13 @@ json application::handle_guest_login(connid id, const json &request) {
     auto pid = sessions.guest_login(id, username);
 
     if (pid.has_value()) {
+        auto s = sessions.get_session_by_pid(*pid);
+    
         return {
             {"type", "guest_login"},
             {"success", true},
-            {"pid", pid.value()}
+            {"pid", *pid},
+            {"resume_token", s->resume_token}
         };
     }
     else {
@@ -200,6 +211,7 @@ json application::handle_authenticated(
     if (type == "logout") return handle_logout(s);
     else if (type == "create_room") return handle_create_room(s, request);
     else if (type == "list_rooms") return handle_list_rooms();
+    else if (type == "list_players") return handle_list_players();
     else if (type == "join_room") return handle_join_room(s, request);
     else if (type == "leave_room") return handle_leave_room(s);
     else if (type == "get_room_state") return handle_get_room_state(s);
@@ -3455,4 +3467,91 @@ json application::handle_spectate_player(const session &s, const json &request) 
     if (response.at("success").get<bool>()) response["pending"] = is_private;
 
     return response;
+}
+
+json application::handle_resume(connid id, const json &request) {
+    std::string token = request.at("resume_token").get<std::string>();
+
+    auto s = sessions.resume(id, token);
+
+    if (!s.has_value()) {
+        return {
+            {"type", "resume"},
+            {"success", false},
+            {"error", "resume_failed"}
+        };
+    }
+
+    const room *r = rooms.find_room_by_pid(s->pid);
+
+    if (r != nullptr) broadcast_room_state(r->rid);
+
+    return {
+        {"type", "resume"},
+        {"success", true},
+        {"pid", s->pid},
+        {"username", s->username},
+        {"resume_token", s->resume_token}
+    };
+}
+
+json application::handle_list_players() {
+    auto players = sessions.get_online_players();
+
+    json result = json::array();
+
+    for (const auto &p : players) {
+
+        std::string status = "lobby";
+        bool spectatable = false;
+        bool requires_approval = false;
+
+        const room *r = rooms.find_room_by_pid(p.pid);
+        auto gid = games.find_game_by_pid(p.pid);
+
+        // active game
+        if (gid.has_value()) {
+            auto g = games.get_game_snapshot(*gid);
+
+            if (g.has_value() && !g->result.has_value()) {
+
+                if (g->training.has_value()) status = "training";
+                else {
+                    status = "playing";
+
+                    if (r != nullptr &&
+                        g->rid == r->rid &&
+                        r->current_game == *gid) {
+
+                        spectatable = true;
+                        requires_approval = r->is_private;
+                    }
+                }
+            }
+        }
+
+        // room member, but not an active participant
+        else if (r != nullptr) {
+
+            if (r->current_game.has_value()) status = "spectating";
+            else status = "in_room";
+        }
+
+        // matchmaking
+        else if (matchmaking.get_request(p.pid).has_value()) status = "matchmaking";
+        
+        result.push_back({
+            {"pid", p.pid},
+            {"username", p.username},
+            {"status", status},
+            {"spectatable", spectatable},
+            {"requires_approval", requires_approval}
+        });
+    }
+
+    return {
+        {"type", "list_players"},
+        {"success", true},
+        {"players", result}
+    };
 }

@@ -5,8 +5,26 @@
 #include <system_error>
 #include <cerrno>
 
-int main() {
+int main(int argc, char **argv){
     try {
+        int port = 8080;
+        
+        if (argc > 2) {
+            std::cerr << "Usage: " << argv[0] << " [port]\n";
+            return 1;
+        }
+
+        if (argc == 2) {
+            std::size_t pos = 0;
+            std::string arg = argv[1];
+
+            port = std::stoi(arg, &pos);
+
+            if (pos != arg.size() || port < 1 || port > 65535) {
+                throw std::invalid_argument("Invalid port");
+            }
+        }
+
         // ignore sigpipe
         struct sigaction sa{};
 
@@ -24,9 +42,9 @@ int main() {
             );
         }
 
-        application server(8080);
+        application server(port);
 
-        std::cout << "Server initialized successfully\n";
+        std::cout << "Server initialized successfully on port " << port << '\n';
 
         server.run();
     }
