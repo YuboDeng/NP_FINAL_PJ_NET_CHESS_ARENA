@@ -1,6 +1,6 @@
 # NetChess Arena — 總開發與驗收清單
 
-基準日期：2026-12-08。版本 1.4（Room/Game 功能補強及回歸測試）。保留 v1.3 架構、分工與原有需求 ID；目標是完整功能，而非 MVP。本清單取代早期交接文件的分工與固定介面假設，不取代已確認的功能目標。
+基準日期：2026-12-10。版本 1.5（Session Token / Heartbeat / Global Player Directory）。保留 v1.4 架構、分工、原有需求 ID 與歷史驗收；目標仍是完整功能，而非 MVP。
 
 **分工：** 你（專案負責人）= Server + 共用棋規；B = Client Logic + Stockfish；C = Database + GUI。Stockfish 由 B 開發，但最終在 Server 端執行。GUI 與 Client Logic 需共同整合；全員協助系統整合。
 
@@ -11,45 +11,55 @@
 - 具體 Interface 保留彈性；先前已同意的行為與數值基準，除非團隊明確修訂，仍然有效。早期交接文件僅供參考，不要求預先設計全部程式碼。
 - 所有正式需求都必須實作及測試，或由團隊明確修訂，不得默默刪除功能。待決策事項另外追蹤，避免將暫時的 Brainstorming 當作已確認承諾。
 
-## 目前狀態（2026-12-08，v1.4）
+## 目前狀態（2026-12-10，v1.5）
 
-**Server 核心及本輪 Room/Game 功能已完成主要回歸驗收；目前延後 DB Integration、Heartbeat 與 Session Reconnection，先交接 Client/GUI。** 這不代表原始完整需求全部完成。I/T 分別記錄，部分完成項目不再因複合需求中的單一缺項被視為全未完成。
+**Server 核心、Guest Resume、Heartbeat、Global Player Directory 與 Configurable Port 已實作；DB、正式 Client 整合及完整重連狀態恢復仍待完成。**
 
-- 前版已驗收 Server 基準：[3f35d7b — Finalize server implementation and integration testing](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/3f35d7bb8520599e2c300e102b85c883d1bc5f47)，前版文件基準：[876e2ab](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/876e2abfdd44a03e07859fd3bec4337b654c6b42)。本輪原始碼尚未核對新版 commit，文件應與本機新版程式及測試一併提交。
-- 前版 WSL C++17 編譯成功（開發者回報無警告）；111 tests in 44.231s，104 PASS / 0 FAIL / 7 SKIP。
-- 本輪更新 A67、新增 A93–A101、F24；開發者本機新版測試：121 tests in 109.969s，OK (skipped=7)。ApplicationTests 94 PASS / 7 SKIP，FinalServerTests 20 PASS / 0 SKIP，合計 **114 PASS / 0 FAIL / 7 SKIP**。
-- 本輪 A39、A65、A66、A73、A82、A92、A101 SKIP；F19 及 F20–F24 PASS。開發者確認舊跳過案例以前已測過，未提供逐項歷史 log；因此記為過往驗收回報、本次未重跑，而不列為本次 PASS。A101 是新增 bare-king timeout case，本輪未驗收。不要把歷史與當次 PASS 加總為 121/121。
-- 測試指令（在 `server/`，以 `make build` 後 `./server` 啟動獨立本機測試 Server，先確認 PID）：`python3 tests/test_application.py -v -f --server-pid "$(pgrep -x server)"`。
-- 如需重跑慢速案例，使用 `NETCHESS_SLOW_TESTS=1 python3 tests/test_application.py -v -f --slow --server-pid "$(pgrep -x server)"`，避免部分測試版本的 decorator 在 CLI 解析前就決定 SKIP。午夜測試另用 `NETCHESS_MIDNIGHT_TEST=1` 並在 UTC+8 午夜前 15–90 秒單獨執行 A92。
-- 下方 B-CLI、C-DB、C-GUI 尚未核對組員本機進度。Stockfish 已在 Server 執行並完成主要整合驗收，僅執行 Client 不必安裝 Stockfish。
+- 已核對 `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee) 的實際新功能及 133-case 測試檔案。未獨立重跑測試。
+- Session Unit Tests：開發者回報 11/11 PASS（含 expiration）。
+- 126-case Token 回歸：119 PASS / 0 FAIL / 7 SKIP，110.695s；另補跑 A39/A65/A66/A73/A82/A101 六項全 PASS（362.057s）。
+- 129-case Heartbeat 回歸：128 PASS / 0 FAIL / 1 SKIP，541.576s。唯一 SKIP 推定 A92（午夜），未取得該項通過紀錄。
+- A110–A113 玩家列表測試：開發者回報 OK；最新 133 cases 已確認存在，尚未取得完整 133-case log。
+- 在 `server/` 啟動獨立測試 Server，確認 PID 與 port 後執行 `python3 tests/test_application.py --port 8080 -v -f --slow --server-pid 12345`（替換 PID）。`--slow` 已修正 decorator 問題；午夜測試另以 `NETCHESS_MIDNIGHT_TEST=1` 在 UTC+8 午夜前 15–90 秒單獨執行 A92。
+- 正式 Client 每 10 秒 ping、token 保存與重連 UI 尚未驗收；B/C 本機開發進度不在此核對範圍。DB 尚未接入 `main`。
 
-### 本輪新增功能與決策
+### 新增功能（v1.5）
+
+| 功能 | 實作 / 驗收 | 行為與限制 |
+|---|---|---|
+| Configurable Port | ☑ / ◐ | 預設 8080，可傳入 1–65535；IPv4 bind address 仍為 INADDR_ANY。多 port 同時執行未另提供測試 log。 |
+| Session Token / Guest Resume | ☑ / ☑ A102–A106 | 32 bytes 隨機 token、64 hex 字元；離線後 60s 內恢復 pid，成功時 rotation，logout/expiration 失效；registered wire login、完整 snapshot 及 missed result recovery 待完成。 |
+| Heartbeat | ☑ / ☑ A107–A109（Server） | Client 每 10s ping；成功 request 更新 last_seen，30s idle deferred disconnect，從 Server 偵測起 60s session retention。正式 Client 整合未驗收。 |
+| Global Player Directory | ☑ / ◐ A110–A113 | 登入後 `list_players`，在線 pid/username/status/spectatable/requires_approval；依 pid 排序，無 token 洩漏；開發者回報測試 OK，無完整 133-case log。 |
+
+### 前輪 Room/Game 功能（v1.4）
+
 
 | 功能 | 實作 / 驗收 | 行為與限制 |
 | --- | --- | --- |
 | Change Room Mode | ☑ / ☑ A67、A93 | 非 Arena 模式可互換、可切入 Arena，不可從 Arena 切出；房主限定、無 active game、清空 seats/queue、保留 members/settings；Arena settings 鎖定。 |
 | Active Leave Room / Seat | ☑ / ☑ A94、A95 | 先認輸或依較早 timeout 結算，離開者不重新入隊，保留最終 game events；離房移除 membership，離座保留 membership。Logout 仍限制 lobby；斷線期限清理另列。 |
-| Spectate a Specific Player | ☑ / ☑ A96–A98、F24 | 以已知在線 pid 尋找 active room game；公開房加入，私人房仍需審核；Direct/Training 不開放；全域玩家搜尋未接入。 |
-| Material-based Draw | ☑ / ◐ A99、A100 PASS；A101 SKIP | 雙方確定子力不足自動和棋；超時或認輸若對手確定無法將死則 outcome=draw，reason 不變。非完整 FIDE dead-position solver；斷線判負政策尚未修改。 |
+| Spectate a Specific Player | ☑ / ☑ A96–A98、F24 | 以已知在線 pid 尋找 active room game；公開房加入，私人房仍需審核；Direct/Training 不開放；全域玩家查詢已於 v1.5 接入；Client UI 搜尋待整合。 |
+| Material-based Draw | ☑ / ☑ A99、A100 PASS；A101 已補測 PASS（完整死局仍待完成） | 雙方確定子力不足自動和棋；超時或認輸若對手確定無法將死則 outcome=draw，reason 不變。非完整 FIDE dead-position solver；斷線判負政策尚未修改。 |
 
 ### 驗收證據及剩餘差距
 
-下表 Axx = ApplicationTests.test_xx；Fxx = FinalServerTests.test_xx。測試證據指本輪 log，另標示歷史回報及 SKIP；未逐一驗證的子項保留部分狀態。
+下表 Axx = ApplicationTests.test_xx；Fxx = FinalServerTests.test_xx。測試證據包含既有案例與本輪開發者 log，另標示歷史回報及 SKIP；未逐一驗證的子項保留部分狀態。
 
 | 範圍／ID | 已完成或已驗證 | 尚未完成／未確認 |
 | --- | --- | --- |
-| S-NET-01–07 | POSIX IPv4 TCP、nonblocking、select、connid、RX/TX、partial write、MSG_NOSIGNAL、每秒 tick；RX 1 MiB、TX 4 MiB、FD_SETSIZE guard；A09–13、A24、F01、F05、F18、F20–23 | 位址／Port 完整設定（預設 8080）；部分 I/O、EINTR 分支、公平性及反覆格式異常斷線未逐一驗收；Heartbeat/DB I/O 延後；FD 測試不是最大登入數保證。 |
+| S-NET-01–07 | POSIX IPv4 TCP、nonblocking、select、connid、RX/TX、partial write、MSG_NOSIGNAL、每秒 tick；RX 1 MiB、TX 4 MiB、FD_SETSIZE guard；A09–13、A24、F01、F05、F18、F20–23 | Port 已可設定，bind address 仍固定 INADDR_ANY；部分 I/O、EINTR 分支、公平性及反覆格式異常斷線未逐一驗收；Server Heartbeat 已接入 A107–109；DB I/O 延後；FD 測試不是最大登入數保證。 |
 | S-PRO-01–07 | NDJSON、type/ACK/Event、結構化 error、Session 授權、FEN/UCI/Ply/Revision；A04–06、A10–16、A23、A55–57、F01、F21–22 | 無通用 request_id、event sequence、hello 協商、history 分頁、TLS；原 256 KiB frame 基準與現行 buffer 上限不同。Client 一次等待一個 ACK，以 job_id 配對非同步工作；可信測試環境使用 plain TCP。 |
-| S-SES-01–08 | Guest login/logout、connection/session 綁定、60 秒保留、在線狀態、離線出隊、Ready 重設；A01–16、A29、A37、A71–72、A79、A91、F05、F19；A94/A95 主動離房離座 | 註冊登入、force_logout、Resume Token、Heartbeat、wire reconnect、active logout、完整 deadline ordering 仍待後續。A39/65/66/73/82 本輪 SKIP，舊案例有歷史驗收回報。 |
+| S-SES-01–08 | Guest login/logout、connection/session 綁定、60 秒保留、在線狀態、離線出隊、Ready 重設；A01–16、A29、A37、A71–72、A79、A91、F05、F19；A94/A95 主動離房離座 | Resume Token、Guest wire resume、Server Heartbeat 已接入 A102–109；A39/65/66/73/82 已補測 PASS。註冊登入、force_logout、完整 snapshot、錯過終局、active logout、完整 deadline ordering 仍待後續。 |
 | S-ROOM-01–04、07–12 | 公私房、房主審核／轉讓、座位與 FIFO、Ready 開局、房間廣播與聊天、輪替、觀戰、Mode 切換；A17–38、A40–54、A57、A63–64、A67、A69、A71–72、A83–84、A93–95、F02–03 | 初次觀戰仍分別 query game_state/history，非原子 snapshot；重連再開局與過期座位清理未完整驗收；aborted 各分支未全驗收。 |
-| S-ROOM-05/06/13 | Random matchmaking、queue 查詢／取消、相容時間、直接開局；A74–81、A85、F04；指定玩家觀戰 A96–98、F24 | Direct game 不自動建房；rated guest 拒絕，DB 帳號端到端 rated 未驗收；全域在線玩家搜尋／Client 篩選未確認。 |
-| S-ROOM-14/15 | Arena streak／daily stats A63、A86；離線出隊／補位 A51、A69、A71–72；對弈中主動離房／離座結算 A94/A95 | 午夜 A92 與過期座位 A73 本輪 SKIP（舊案例有歷史驗收回報）；房間銷毀後持久化、逾期清理與 deadline 的完整原子處理未確認。 |
-| S-CHESS-01–07 | Vendored Disservin chess-library，Game Manager 權威驗證、FEN/UCI、History、Undo；A55–61、A70、A77、A81、A99–100、F11–15；material-based draw 已補強 | 課程許可及版本／授權確認、所有特殊棋步、完整 dead position、Perft/Oracle 及 Client 共用棋規仍需核對；A101 本輪 SKIP。 |
-| S-GAME-01–03、09–12 | Active Game、獨立設定、steady_clock、Revision、合法性、Training／AI、Undo、Hint/Evaluation、取消及 stale result；A54–56、A68、F10–16、F18–19 | A65/A66/A82、A101 本輪 SKIP；舊案例有歷史驗收回報。 |
-| S-GAME-04–08、13 | move_made/game_state/game_finished、History、Draw/Claim、Resign/Rematch、終局清理、material-based draw；A55–61、A70、A77、A80–81、A87–91、A94–100、F03–04、F17 | 無每秒 clock push、event sequence、原子重連 snapshot／分頁；DB Record/冪等寫入與 rated 未接入；完整死局、deadline 及多人 aborted 分支未完全驗收，A101 SKIP。 |
+| S-ROOM-05/06/13 | Random matchmaking、queue 查詢／取消、相容時間、直接開局；A74–81、A85、F04；指定玩家觀戰 A96–98、F24 | Direct game 不自動建房；rated guest 拒絕，DB 帳號端到端 rated 未驗收；全域在線玩家查詢 A110–113 已接入；Client 篩選、房間成員預覽仍待完成。 |
+| S-ROOM-14/15 | Arena streak／daily stats A63、A86；離線出隊／補位 A51、A69、A71–72；對弈中主動離房／離座結算 A94/A95 | 午夜 A92 待驗收，過期座位 A73 已補測 PASS；房間銷毀後持久化、逾期清理與 deadline 的完整原子處理未確認。 |
+| S-CHESS-01–07 | Vendored Disservin chess-library，Game Manager 權威驗證、FEN/UCI、History、Undo；A55–61、A70、A77、A81、A99–100、F11–15；material-based draw 已補強 | 課程許可及版本／授權確認、所有特殊棋步、完整 dead position、Perft/Oracle 及 Client 共用棋規仍需核對；A101 已補測 PASS。 |
+| S-GAME-01–03、09–12 | Active Game、獨立設定、steady_clock、Revision、合法性、Training／AI、Undo、Hint/Evaluation、取消及 stale result；A54–56、A68、F10–16、F18–19 | A65/A66/A82、A101 已補測 PASS；完整 competing-deadline 邊界仍待驗收。 |
+| S-GAME-04–08、13 | move_made/game_state/game_finished、History、Draw/Claim、Resign/Rematch、終局清理、material-based draw；A55–61、A70、A77、A80–81、A87–91、A94–100、F03–04、F17 | 無每秒 clock push、event sequence、原子重連 snapshot／分頁；DB Record/冪等寫入與 rated 未接入；完整死局、deadline 及多人 aborted 分支未完全驗收，A101 已補測 PASS。 |
 | S-INT-01/02/06/09/10 | Application 協調 Manager、Event Loop 所有權、記憶體 rating 核心與結算入口 | DB Worker、Pending Record、永久 ID、版本化持久化與錯誤重試延後。 |
 | S-INT-03/04/07/08 | Stockfish 非阻塞 pipes/select、有限 queue、取消、回收、崩潰恢復；白方視角 cp/mate、PV、賽後分析、獨立 job snapshot／routing；F10–18、F20、F23 | 無 streaming progress；archive 僅記憶體最近 128 局（非 aborted、最多 2048 ply）；回傳型別與引用生命週期未全面獨立驗收。 |
-| S-INT-05、ALL-01–14 | Server 已可獨立編譯測試，README/Protocol 更新；本輪 114 PASS | Client/GUI/DB 端對端整合、Mock、完整系統驗收及 Demo 未核對。 |
+| S-INT-05、ALL-01–14 | Server 已可獨立編譯測試，README/Protocol 更新；129-case 128 PASS / 1 SKIP；最新共 133 cases | Client/GUI/DB 端對端整合、Mock、完整系統驗收及 Demo 未核對。 |
 | B-ENG-01–08 | fork/exec/pipe、UCI handshake、兩個 engine、Skill Level 0–20、bestmove/info、四種 Job purpose、cancel/timeout/restart；F10–18、F20 | DB Worker 整合時檢查多執行緒 fork 安全；任意 FEN、streaming progress、模擬 UCI、獨立引擎測試與各 timeout/shutdown 分支未全面驗收。 |
 
 ### 交付與剩餘工作（執行清單）
@@ -57,10 +67,13 @@
 - [x] 前版 Server 核心、Stockfish 整合、Fix 1–7 與交接文件已提交 main。
 - [x] 本輪 Change Room Mode、Active Leave Room/Seat、Spectate Player 與 material-based draw 開發；A93–A100、F24 PASS。
 - [x] 新版 121 項測試中 114 PASS / 0 FAIL / 7 SKIP；所有 FinalServerTests 通過。
-- [ ] 依需求補跑新增 A101，並保留本輪 SKIP 與舊案例歷史驗收回報的區別。
-- [ ] 提交本輪程式／測試與 README、Protocol、Checklist、Chess API 更新；同步 Client Developer，確認新 ACK/Event 契約。
+- [x] A101 及其他五項 slow cases 補跑全 PASS；A92 午夜待驗收。
+- [x] v1.5 Server 程式及測試已提交 main（a9d78630）。
+- [ ] 提交 v1.5 README / Protocol / Checklist 更新；同步 Client Developer，確認新 ACK/Event 契約。
 - [ ] **延後：** DB Worker、Registered Login/Register、Rating/Persistence、History Pagination、Leaderboard/Profile。
-- [ ] **延後：** Heartbeat、Resume Token、Session Reconnection、Duplicate Login/Force Logout、完整斷線 Deadline 與清理政策。
+- [x] Server Heartbeat、Resume Token、Guest 基本重連、Global Player Directory、Configurable Port。
+- [ ] 完整 Session/Room/Game/History Snapshot、Missed Game Result Recovery、Completed Game/History Query、Active Logout、Room Detail Preview、Periodic Clock Synchronization。
+- [ ] Duplicate Login/Force Logout、完整斷線 Deadline、獨立未登入期限、Guest Username Validation、Stale AI Job Cleanup。
 - [ ] 核對 B/C 分支及接口，完成 Client/GUI/DB 與 Server 端到端整合。
 - [ ] 團隊確認原始完整需求與現行交付差距；TLS、通用 Request ID、版本協商、完整 dead-position solver 等不默默刪除。
 - [ ] 完成期末 Demo、簡報及最終系統驗收。
@@ -98,7 +111,7 @@
 | S-SES-01 | 透過 DB 註冊及登入，支援訪客登入、登出及 Session 生命週期；唯一 playerid、可選的永久 userid 與可選的 connid。 | ◐ | ◐ |
 | S-SES-02 | 每條 Connection 僅綁定一個身分，每個註冊帳號僅有一個有效綁定；重複登入接管、force_logout，撤銷舊連線權限。 | ◐ | ◐ |
 | S-SES-03 | 玩家在線狀態及活動狀態（大廳、配對中、對弈、觀戰、斷線），向相關 Client 發送一致的狀態更新。 | ◐ | ◐ |
-| S-SES-04 | 安全隨機 Resume Token；接管／重連時撤銷或更新舊 Token，拒絕無效或過期 Token。 | ☐ | ☐ |
+| S-SES-04 | 安全隨機 Resume Token；接管／重連時撤銷或更新舊 Token，拒絕無效或過期 Token。（Guest 已實作及驗收；registered 接管 wire 整合未完成。） | ◐ | ◐ |
 | S-SES-05 | Client 每 10 秒 Ping；30 秒未收到有效訊息即判定斷線；從 Server 偵測斷線起保留 60 秒重連期限（先前已確認）。 | ◐ | ◐ |
 | S-SES-06 | 非預期斷線保留 Session、房間成員／座位及 pid；排隊者立即移出房間 Waiting Queue，不保留順位；重連恢復最新 Session/Room/Game Snapshot（含歷史與棋鐘），不恢復過期棋局。 | ◐ | ◐ |
 | S-SES-07 | 斷線棋鐘繼續；以最早有效棋鐘超時或 60 秒斷線期限結算，雙方斷線亦同；主動登出／離房／離座依認輸流程；重連及登入接管不得被舊連線 disconnect 誤傷。 | ◐ | ◐ |
@@ -291,6 +304,8 @@ P0：Transport/Protocol/Session、Room、正式棋局與棋規／棋鐘、觀戰
 不要等到最後才測試 Reliability。開發採 Top-down、一次一個 Function、僅新增必要宣告與資料結構。測試可依當前開發安排延後，但不能將未測試需求勾為驗收通過。
 
 ## 來源依據
+
+v1.5：main [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee) 的實際 Server 原始碼、新增 A102–A113 與開發者 126/129-case 回歸、六項 slow 補測及玩家列表測試回報。文件更新不代表尚未接入功能已完成；未獨立重跑測試。
 
 v1.4：本輪上傳的 Application 原始碼、開發者確認的 Room/Game 設計、WSL 121 tests in 109.969s（114 PASS / 0 FAIL / 7 SKIP），及開發者補充舊跳過案例先前測過。尚未核對本機最終 Room/Game 原始碼或新版 commit；未獨立重跑測試。原有 ID、分工、Backlog 保留；新增部分完成標記，不將歷史回報混入本次結果。
 

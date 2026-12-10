@@ -2,20 +2,20 @@
 
 > 目的：說明 Client 如何透過 TCP 與 Server 交換訊息、追蹤狀態與處理非同步事件。本文不是 JSON library、棋規或 Stockfish UCI API 的重複說明。
 >
-> 適用版本：前一個已驗收 Server commit [`3f35d7b`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/3f35d7bb8520599e2c300e102b85c883d1bc5f47)（111 cases，104 PASS / 7 SKIP）。本輪新增 Room/Game 功能依上傳的 Application 程式、本輪設計及開發者本機測試 log 更新：121 tests，114 PASS / 0 FAIL / 7 SKIP。新版 commit 尚未核對。
+> 適用版本：2026-12-10，Server `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee)（Session Token、Heartbeat、Global Player Directory 與 Configurable Port）。本文件以該 commit 的 Server handlers、serializers、Session/TCP 實作及 133 個 Application test cases 為準；129-case 本機回歸紀錄為 128 PASS / 0 FAIL / 1 SKIP，後續玩家列表測試由開發者回報通過，尚未取得完整 133-case 回歸 log。
 
 ## 1. Transport 與訊息分類
 
-- TCP IPv4，預設 port `8080`；連線持續存在，雙向傳輸。Server 不要求 Client 每次操作重新連線。
+- TCP IPv4，預設 port `8080`，可用 `./server 8081` 指定其他 port（1–65535；每個 Server process 的記憶體狀態獨立）；連線持續存在，雙向傳輸。Server 不要求 Client 每次操作重新連線。
 - UTF-8 NDJSON：每筆訊息為一個 compact JSON object，末尾加上實際 LF (`\n`)。不要用 pretty-print JSON 傳輸。字串中的換行須由 JSON serializer escape。
 - TCP 是 byte stream，不保證一次 `send()` 對應一次 `recv()`；Client 必須保留未讀完的 RX buffer，按 LF 拆出所有完整訊息。寫入端也要處理 partial write，不可假設一次 `send()` 全部送完。
 - 資源限制：每連線 RX buffer 1 MiB、待送 TX buffer 4 MiB，超限會斷線。RX 在 append 後、拆行前檢查，是 buffer 上限而非獨立 JSON frame 長度保證。使用 `select()`，受監控的 FD 必須小於 `FD_SETSIZE`（Linux/glibc 通常為 1024）；listener、Stockfish pipes 等也佔用 FD，因此不能將此值當成可同時登入的 Client 數。FD 超限的新連線可能在建立 TCP 後立即被關閉。
-- 目前不提供 TLS、heartbeat、通用 request ID 或訊息重送機制。TCP 只保證同一條有效連線的 byte order，不代表跨連線事件同時抵達，也不保證斷線前的應用操作沒有執行。
+- 目前提供 application-level Heartbeat（10s / 30s）與 60s Session Resume；仍不提供 TLS、通用 request ID 或跨連線訊息重送機制。TCP 只保證同一條有效連線的 byte order，不代表跨連線事件同時抵達，也不保證斷線前的應用操作沒有執行。
 
 | 類別 | 方向 | 辨識方式 |
 |---|---|---|
 | Request | Client → Server | `type` 為操作名稱 |
-| Response / ACK | Server → 發出 request 的連線 | 通常 `type` 與 request 相同，含 `success` |
+| Response / ACK | Server → 發出 request 的連線 | 通常 `type` 與 request 相同，含 `success`；`ping` 的成功回覆為 `pong` |
 | Event | Server → 相關在線 Client | 例如 `room_state`、`move_made`、`game_finished`；分析結果 Event 也含 `success` |
 | Generic error | Server → 發出 request 的連線 | `type:"error"`、`success:false`、`error` |
 
@@ -45,9 +45,9 @@ flowchart TD
 
 1. 首先辨識已知 Event type（包含有 `success` 的 `hint_result` 等）；其餘才進入 ACK 判斷。
 2. 目前沒有 `request_id`，建議同時間僅允許一個等待 ACK 的 Request，尤其同 type 或可能收到 generic error 的操作。ACK 完成後即能發出其他 Request，不需等待 Stockfish terminal result。
-3. ACK 配對使用 request type；`type:error` 配對目前唯一等待 ACK 的 request。搜尋工作另依 `job_id` 配對，不可拿 `success` 一欄當作 ACK 的唯一判斷。
+3. ACK 配對使用 request type（`ping` 對應 `pong`，不是 `ping`）；`type:error` 配對目前唯一等待 ACK 的 request。搜尋工作另依 `job_id` 配對，不可拿 `success` 一欄當作 ACK 的唯一判斷。
 4. `room_state`、`game_state`、`game_finished` 即使在 ACK 前抵達，仍立即更新本地狀態；後到的 ACK 不得覆蓋較新的狀態。
-5. 收到 EOF 或 socket error 時，清理 pending request/job，停止把舊連線的事件套用到新連線。等待 ACK timeout 不代表操作一定未執行；由於沒有 request_id，不能直接清除舊 pending ACK 並在同一連線提交下一個 request，否則遲到的 ACK 或 generic error 可能配對錯誤。保持 receiver 運行，暫停新 request 直到舊 ACK 抵達，或主動關閉連線並建立新 session。不可盲目重送 `make_move` 等有副作用的操作。搜尋結果的等待 timeout 不等於 ACK timeout；仍須依 job_id 處理遲到的 terminal result。
+5. 收到 EOF 或 socket error 時，清理 pending request/job，停止把舊連線的事件套用到新連線。等待 ACK timeout 不代表操作一定未執行；由於沒有 request_id，不能直接清除舊 pending ACK 並在同一連線提交下一個 request，否則遲到的 ACK 或 generic error 可能配對錯誤。保持 receiver 運行，暫停新 request 直到舊 ACK 抵達，或主動關閉連線、建立新 TCP connection 並嘗試 `resume`。不可盲目重送 `make_move` 等有副作用的操作。搜尋結果的等待 timeout 不等於 ACK timeout；仍須依 job_id 處理遲到的 terminal result。
 
 ## 3. Client State Model
 
@@ -58,6 +58,12 @@ stateDiagram-v2
     [*] --> Disconnected
     Disconnected --> Connected: TCP connect
     Connected --> Lobby: guest_login ACK
+    Connected --> Recovering: resume ACK
+    Recovering --> Lobby: no current activity
+    Recovering --> Room: current room, no active game
+    Recovering --> RoomGame: current room game
+    Recovering --> DirectGame: known gid, active direct game
+    Recovering --> Training: known gid, active training game
     Lobby --> Connected: logout ACK
     Lobby --> Room: create/join/spectate/approval + room_state
     Room --> Lobby: leave_room ACK
@@ -79,7 +85,7 @@ stateDiagram-v2
 
 | State | 權威來源 |
 |---|---|
-| Session | `guest_login` ACK 的 `pid`，連線生命週期 |
+| Session | `guest_login` / `resume` ACK 的 `pid` 與最新 `resume_token`；連線生命週期與本地保留的 username / gid |
 | Room | `room_state` 或 `get_room_state` ACK；members、players、queue、owner、current_game |
 | Matchmaking | `join/leave_matchmaking` ACK、`get_matchmaking_state`、`game_started`、`matchmaking_failed` |
 | Game | `game_state` 或 `get_game_state` ACK；gid、FEN、revision、clock、turn、result |
@@ -97,12 +103,44 @@ Lobby 的定義：已登入、沒有 room、沒有 active game、不在 matchmak
 ```text
 Client -> Server: TCP connect
 Client -> Server: guest_login(username)
-Server -> Client: ACK(guest_login, pid)
+Server -> Client: ACK(guest_login, pid, resume_token)
 Client -> Server: list_rooms
 Server -> Client: ACK(list_rooms, rooms)
 ```
 
-Server 不會因 TCP connect 就自動登入或推送房間列表。Guest username 不等於唯一帳號，可能重名；身份以 pid 辨識。`logout` 僅在 lobby 可成功，清除登入與相關 pending join/rematch；TCP 連線仍可用，之後可重新 `guest_login`。Client 不得將 logout 當成 disconnect 的同義詞。
+Server 不會因 TCP connect 就自動登入或推送房間列表。Guest username 不等於唯一帳號，可能重名；身份以 pid 辨識。`logout` 僅在 lobby 可成功，清除登入與相關 pending join/rematch；TCP 連線仍可用，之後可重新 `guest_login`。Client 不得將 logout 當成 disconnect 的同義詞；成功 logout 會使原 token 失效，Client 應清除本地 token。
+
+
+成功登入的實際 wire schema：
+
+```json
+{"type":"guest_login","username":"Alice"}
+{"type":"guest_login","success":true,"pid":0,"resume_token":"<64 lowercase hex characters>"}
+```
+
+上方 token 是格式占位符，不可原樣送回 Server。Token 是 32 bytes 隨機值的 64 字元小寫 hex 編碼，不是 UID/PID，也不是永久帳號密碼。應私下保存最新 token，不要輸出到一般 log 或交給其他玩家。Server restart 會清空記憶體內 Session；目前不支援 registered login/register。
+
+### 4.1.1 Global Player Directory（list_players）
+
+登入後即可查詢，不限於 lobby；未登入回覆 `{"type":"list_players","success":false,"error":"not_logged_in"}`。
+
+```json
+{"type":"list_players"}
+{"type":"list_players","success":true,"players":[{"pid":0,"username":"Alice","status":"lobby","spectatable":false,"requires_approval":false},{"pid":5,"username":"Bob","status":"playing","spectatable":true,"requires_approval":true}]}
+```
+
+| status | 意義 |
+|---|---|
+| `lobby` | 無房間、無棋局、未配對 |
+| `matchmaking` | 正在等待配對 |
+| `in_room` | 在房間內，房間目前沒有進行中的棋局 |
+| `playing` | 正在多人對弈（包含 direct matchmaking） |
+| `spectating` | 在有進行中棋局的房間內，但不是參賽者 |
+| `training` | AI Challenge 或 Assisted Practice |
+
+- 列表包含 requester 自己，只回傳有 active connection 的玩家，依 pid 升序；username 可以重複。斷線被偵測後從列表消失，成功 resume 後以原 pid 重新出現。
+- `spectatable` 表示目標有可觀戰的 active room game；private room 同時有 `requires_approval:true`。Direct game / Training 均不可觀戰。實際加入權限仍由 `spectate_player` 驗證，requester 必須在 lobby。
+- 此 API 為 pull-based snapshot，不會自動廣播全域列表。Client 可按需刷新並在本地搜尋／排序；不回傳 uid、cid、resume_token、私人棋譜或房間內容。狀態可能在查詢後改變，以後續操作回覆為準。
 
 ### 4.2 公開房間
 
@@ -268,7 +306,7 @@ S -> Room: subsequent move_made / game_state / game_finished
 {"type":"spectate_player","pid":12}
 ```
 
-Requester 必須在 lobby，`pid` 是已知的目標 runtime player ID。目標必須在線，且正在進行房間棋局；不支援 Direct Matchmaking、AI Training 或全域玩家搜尋。Server 將 pid 解析為 gid / rid，重用公開加入或私人申請流程。
+Requester 必須在 lobby，`pid` 是已知的目標 runtime player ID。目標必須在線，且正在進行房間棋局；不支援 Direct Matchmaking 或 AI Training 觀戰。目標 pid 可由 `list_players` 取得。Server 將 pid 解析為 gid / rid，重用公開加入或私人申請流程。
 
 公開房間：`player_joined` → `room_state` → Requester ACK `{"type":"spectate_player","success":true,"rid":3,"pending":false}`。Client 依 `current_game` 取得 gid，再按本節的 snapshot/history 流程同步。
 
@@ -593,7 +631,7 @@ Room game 的觀戰者是房間成員；Direct game 與 Training 沒有對應房
 
 ```text
 Disconnected Client: socket EOF/error -> stop sending, clear pending, mark offline
-Server: detect EOF/error -> mark session offline
+Server: detect EOF/error or heartbeat timeout -> mark session offline
 Server: clear matchmaking queue / rematch, remove waiting queue entries
 Server -> Room online members: room_state (offline member; idle ready reset)
 After ~60 s session expiration:
@@ -603,7 +641,44 @@ After ~60 s session expiration:
     session removed
 ```
 
-Server 保留離線 session 約 60 秒的設計不等於 Client 已經能重連原身分。目前沒有公開 resume token、registered login 或 reconnect request，重新 `guest_login` 會建立新 pid，不能冒用舊棋局或舊分析權限。等待到期期間可能仍保留原座位/棋局；以 Server Event 為準。若玩家棋鐘較早歸零，可能先因 timeout 終局。Offline session 不保證收到任何歷史通知或 terminal result；Client 新連線需重建本地 session state。
+Server 從偵測斷線並執行 Session disconnect 起保留 60 秒，不是從 Client 實際失去網路的瞬間開始計時。棋鐘持續計時，可能先於重連期限結束。等待期間保留 pid、房間成員／座位；配對與房間 waiting queue 已移除，不恢復舊順位。
+
+### 10.2.1 Heartbeat（ping / pong）
+
+```json
+{"type":"ping"}
+{"type":"pong","success":true}
+```
+
+- Client 應從 TCP connect 起每 10 秒發送 ping，即使閒置、對弈、觀戰或等待 Stockfish；未登入也可 ping。這是 Client 的排程責任，Server 不主動發 ping。
+- Server 在 connection 建立時初始化 `last_seen`；以 `steady_clock` 計時。任何 `success:true` 的 response（含 pong）更新活動時間；invalid JSON、incomplete frame、unknown/failed request 不續期。
+- 30 秒沒有成功 request 時，TCP layer 標記 closing，沿用 deferred cleanup 與原本 `handle_disconnect`。`select()` 約每秒喚醒；偵測時間並非硬即時，EOF/error 可提早斷線。一般 idle timeout 也適用未登入連線，但 pre-auth ping 可續期，尚無獨立的登入期限。
+- `pong` 是 ping 的 ACK，不是遊戲 event。Client 應讓 heartbeat 經共用 TX queue/receiver，避免其他 thread 直接 recv 搶走 ACK。現行無 request_id，建議將 ping 也納入單一 pending ACK 排程；若 ACK 長時間未回且無法維持 heartbeat，停止舊連線並走重連流程。
+
+### 10.2.2 Guest Session Resume（resume）
+
+```json
+{"type":"resume","resume_token":"<latest token>"}
+{"type":"resume","success":true,"pid":0,"username":"Alice","resume_token":"<rotated token>"}
+```
+
+正常流程：
+
+```text
+Client: EOF/error or heartbeat failure -> close old socket, clear old pending requests/jobs
+Client: TCP connect to same running Server / port
+Client -> Server: resume(latest saved token), before any guest_login
+Server -> Room online members (including resumed client): room_state, if still in room
+Server -> Client: resume ACK (same pid, username, new resume_token)
+Client: replace saved token; query current room/game/history as applicable
+```
+
+- 僅接受尚未登入的 connection、正確格式且未過期的 token、原 session 已離線。成功後舊 token 立即失效，必須保存新 token。正常 logout 或 session 到期亦使 token 失效。
+- 無效、過期、已使用或原連線仍在線的 token 回覆 `{"type":"resume","success":false,"error":"resume_failed"}`；缺少必要欄位／型別錯誤回覆 generic `invalid_request`。拒絕不建立新身分。舊 connection 尚未被偵測離線時可有限重試（間隔退避），不要先 guest_login；期限屆滿後才進行新的登入流程。
+- Room `room_state` **可能在 resume ACK 前到達**，receiver 必須接收並暫存／處理；resume 不主動推送完整 `game_state` 或 history。可查 `get_room_state` 找回 current_game，再用 `get_game_state(gid)` / `get_game_history(gid)` 同步 revision、FEN、棋鐘及棋譜（§8）。Direct/Training 需保存原 gid，目前沒有 `get_session_state` 查回遺失 gid 的入口。
+- 若斷線期間棋局已結束，不會重播 `game_finished`；目前 active-game query 無法取回已移除的棋局，完整終局恢復仍待實作。不要假設恢復身分代表恢復舊棋局、配對順位或 pending jobs。
+- Token rotation 的 ACK 若遺失，舊 token 可能已失效且 Client 未取得新 token；目前無 token delivery acknowledgement／恢復機制。Plain TCP 無加密，僅用可信課程展示網路。
+
 
 ### 10.3 Engine Recovery 與 Resource Safety
 
@@ -622,17 +697,18 @@ Client 開發優先順序：
 - [ ] Room Mode 單向 Arena 切換、指定玩家觀戰（含 pending）、Active Leave 結算事件與 ACK 順序。
 - [ ] History 與 revision 同步，保存 final history；終局 ACK 不復活舊 game。
 - [ ] Hint/evaluation/post-game job_id、取消、過期結果和 timeout 處理。
-- [ ] Disconnection 清理與重新登入；不要宣稱 guest resume 已支援。
+- [ ] Client 定期 ping、pong dispatch、30s 斷線處理、60s 內 guest resume、保存 rotated token；按 §10.2 重建狀態，測試 event-before-ACK。
+- [ ] `list_players` 查詢與 UI 搜尋／刷新，依 `spectatable` / `requires_approval` 呼叫觀戰流程。
 - [ ] 以雙 Client + Spectator 實際測試訊息交通；訓練、Undo、Replay 與 Engine Error 均驗證。
 
-本階段不承諾：DB 持久化、帳號註冊登入、完整 rated wire workflow、guest session resume、heartbeat、TLS、跨連線訊息補送或即時 Stockfish progress、全域玩家搜尋、完整 FIDE dead-position solver。這些不是現有 protocol 的隱含功能。
+本階段仍不承諾：DB 持久化、帳號註冊登入、完整 rated wire workflow、原子 Session/Room/Game/History Snapshot、遺失 gid 與錯過終局結果的恢復、active logout、獨立 pre-auth timeout、TLS、通用 request ID / event sequence、跨連線訊息補送、固定頻率棋鐘推送、即時 Stockfish progress、公開房間成員預覽或完整 FIDE dead-position solver。Guest resume、Server heartbeat、全域在線玩家查詢已支援；正式 Client 整合尚待驗收。
 
 ### 文件與驗證來源
 
 - `server/src/application.cpp`：request dispatch、授權、event routing、settlement、stockfish job results。
 - `server/src/protocol.cpp`、`server/src/tcp_serv.cpp`：JSON framing、socket、buffer 與 event loop。
 - `server/src/{game,room,session,matchmaking,rating,stockfish}.cpp`：各 domain state 與 lifecycle。
-- `server/tests/test_application.py`：前版已驗收 111 tests（104 PASS / 7 SKIP）；本輪更新 A67、新增 A93–A101 與 F24，共 121 tests。開發者新版 WSL log：121 tests in 109.969s，OK (skipped=7)，114 PASS / 0 FAIL。A93–A100、F19–F24 通過；A101、A39、A65、A66、A73、A82、A92 本次 SKIP。開發者確認舊跳過案例先前已測過，惟未提供逐項歷史 log；A101 新案例本次未驗收。
+- `server/tests/test_application.py`：121-case 歷史回歸 114 PASS / 7 SKIP；加入 A102–A106 後 126 cases（119 PASS / 7 SKIP），另補跑六項 slow cases 全 PASS；加入 A107–A109 後 129 cases（128 PASS / 1 SKIP，541.576s；推定 A92）。最新加入 A110–A113，原始碼共 133 cases；開發者回報玩家列表 OK，尚無完整 133-case log。Session unit tests 開發者回報 11/11 PASS。
 - 外部 API 技術筆記：[JSON](JSON_API.md)、[Chess](chess_api.md)、[Clock](clock_api.md)、[Random](random_api.md)、[Elo](elo_update.md)、[Stockfish / UCI](stockfish_api.md)。這些不是完整 wire message schema；本文件以訊息時序與行為契約為重點，欄位細節仍以 application serializers / handlers 與測試為準。
 
-**版本核對：** 既有行為以 `3f35d7b` 為已驗收基準；本輪 Application handlers 已核對上傳的本機程式，Room/Game 修改依本輪設計及新版開發者測試結果記錄；新版 commit 與 Room/Game 最終原始碼未獨立核對，本次未重新執行測試。後續 wire behavior 修改須同步更新本文件及相關測試。
+**版本核對：** 本次已核對 Server `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee) 的新功能、handlers 與測試清單；未獨立重跑測試或驗證其他 branch、正式 GUI、DB 與跨機器整合。所有未完成行為均明確標記，不是既有 wire contract。

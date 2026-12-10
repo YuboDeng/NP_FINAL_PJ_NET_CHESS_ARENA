@@ -11,9 +11,10 @@ NetChess Arena 是以 C++17 實作的多人西洋棋網路系統。Server 透過
 - **Spectating**：中途加入房間或指定在線參賽玩家觀戰（私人房仍需審核）、同步棋局及棋譜、觀戰事件廣播。
 - **AI training**：Challenge / Assisted、可調棋力、選色、不限時或限時訓練、Hint、Evaluation、Undo。
 - **Post-game analysis**：以歷史 ply 分析已結束棋局，支援取消非同步工作。
+- **Session & reliability**：Guest Login/Resume Token、token rotation、60s reconnect retention、10s Client ping / 30s Server idle timeout；登入後可用 `list_players` 查詢在線玩家與觀戰資格。
 - **Event-driven networking**：nonblocking TCP、`select()` I/O multiplexing、NDJSON framing、非同步 Stockfish process pool。
 
-前一個已驗收的 Server checkpoint 為 commit [`3f35d7b`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/3f35d7bb8520599e2c300e102b85c883d1bc5f47)，並有開發者本機整合測試紀錄。本文件涵蓋本輪 Room/Game 功能修改及開發者本機新版驗收紀錄（121 tests，114 PASS / 7 SKIP）。新版 commit 尚未核對，應與本機原始碼及測試一併提交。Client UI、DB 與註冊登入等其他模組不在此 Server 交付聲明內。
+目前 Server 原始碼基準為 `main` commit [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee)（2026-12-10）。已核對最新 Port、Session Token、Heartbeat 與 Global Player Directory 實作；Server 可在不使用 DB 的情況下獨立啟動。129-case 本機回歸為 128 PASS / 0 FAIL / 1 SKIP；最新測試檔案共 133 cases，新增玩家列表測試由開發者回報 OK，尚無完整 133-case log。正式 Client/GUI 與 DB 整合不在此 Server 驗收聲明內。
 
 ## Architecture
 
@@ -58,7 +59,7 @@ make build
 ./server
 ```
 
-預期輸出 `Server initialized successfully`。`make`（預設 target）也會 build 並直接執行 Server；`make clean` 移除執行檔。Server 保持執行，再從另一個 terminal 啟動 Client 或測試。
+預期輸出 `Server initialized successfully on port 8080`。可用 `./server 8081` 指定 port（1–65535）；多個 process 的房間、棋局、session 不共享。`make`（預設 target）也會 build 並直接執行 Server；`make clean` 移除執行檔。Server 保持執行，再從另一個 terminal 啟動 Client 或測試。
 
 ## Client Integration
 
@@ -67,6 +68,8 @@ make build
 - TCP / UTF-8 / NDJSON、persistent receive loop、ACK 與 Event 的區別。
 - 登入、房間、開局、走棋、觀戰、配對、再戰、訓練與分析的完整訊息時序。
 - Event routing、state synchronization、revision/history、job cancellation 與斷線限制。
+- Guest login 回傳 `resume_token`；`resume` 恢復原 PID 並輪換 token。Client 必須保存最新 token、每 10 秒發送 `ping` 並接收 `pong`，重連後再查詢權威狀態。
+- `list_players` 提供在線玩家、活動狀態及觀戰資格；私人房間仍需批准。
 
 請勿將每次 `send()` 後收到的下一筆 JSON 一律當成 ACK；Server 可能先送 Event。實際 JSON 欄位以 Server handlers、serializers 與測試為準。
 
@@ -86,10 +89,10 @@ pgrep -ax server
 python3 tests/test_application.py -v -f --server-pid 12345
 ```
 
-Crash test 會刻意終止指定 Server 的 Stockfish 子進程；resource tests 會施加資源壓力。僅對開發測試環境執行。既有 module tests 位於 `server/tests/`，供開發期間獨立驗證。七項慢速測試（含 final disconnect 與 bare-king timeout test）建議在 Python 啟動前設定 `NETCHESS_SLOW_TESTS=1` 並加上 `--slow`，避免舊測試版本的 decorator 提前判定 SKIP：
+Crash test 會刻意終止指定 Server 的 Stockfish 子進程；resource tests 會施加資源壓力。僅對開發測試環境執行。既有 module tests 位於 `server/tests/`，供開發期間獨立驗證。現行 `--slow` 已修正舊版 decorator 問題，可啟用八項慢速 Application cases（含 heartbeat timeout）及 F19；測試 Client 已加入 keepalive，避免等待棋鐘或 session expiration 時被意外斷線。
 
 ```bash
-NETCHESS_SLOW_TESTS=1 python3 tests/test_application.py -v -f --slow --server-pid 12345
+python3 tests/test_application.py --port 8080 -v -f --slow --server-pid 12345
 ```
 
 午夜測試需於台灣時間午夜前 15–90 秒，單獨以 `NETCHESS_MIDNIGHT_TEST=1 python3 tests/test_application.py ApplicationTests.test_92_arena_daily_midnight_settlement -v` 執行。
@@ -116,6 +119,28 @@ NETCHESS_SLOW_TESTS=1 python3 tests/test_application.py -v -f --slow --server-pi
 `Ran 121 tests in 109.969s`，`OK (skipped=7)`（開發者本機 log）。更新 A67，新增 A93–A101 與 F24。A93–A100、F24 通過，F19 斷線判負與 F20–F23 robustness 亦通過。A101（bare-king timeout）及 A39、A65、A66、A73、A82、A92 本次 SKIP。開發者確認舊的跳過案例先前已測過；舊測試結果屬歷史驗收回報，不計入本輪 PASS，且未提供逐項歷史 log。A101 是新增案例，本輪未驗收。
 
 
+### Session Token / Heartbeat / Player Directory（2026-12-10）
+
+| Suite / Run | Cases | PASS | FAIL | SKIP |
+|---|---:|---:|---:|---:|
+| Session Unit Tests（開發者回報） | 11 | 11 | 0 | 0 |
+| Token integration + regression | 126 | 119 | 0 | 7 |
+| 補跑 A39/A65/A66/A73/A82/A101 | 6 | 6 | 0 | 0 |
+| Heartbeat integration + regression（541.576s） | 129 | 128 | 0 | 1 |
+| Player Directory（A110–A113） | 4 | 開發者回報 OK | — | — |
+
+最新 `main` 含 133 個 Application test cases；不將分次結果冒稱為單次 133-case PASS。129-case 的唯一 SKIP 推定為 A92，尚無完整逐項 log 確認。A92 需真實 UTC+8 午夜邊界；目前未取得通過紀錄。
+
+從 `server/` 對獨立測試 Server 執行：
+
+```bash
+python3 tests/test_application.py --port 8080 -v -k test_102 -k test_103 -k test_104 -k test_105 -k test_106
+python3 tests/test_application.py --port 8080 --slow -v -k heartbeat
+python3 tests/test_application.py --port 8080 -v -k player_directory
+```
+
+A102–A106 驗證 token、lobby/room game resume；A107–A109 驗證 ping、timeout、resume；A110–A113 驗證玩家列表與各狀態。完整回歸仍以上方 `--slow --server-pid` 指令為準。
+
 ## Repository Guide
 
 ```text
@@ -139,10 +164,10 @@ docs/
 
 ## Current Limitations
 
-此 Server checkpoint 以 guest login 與記憶體狀態為主；註冊登入、DB 持久化、可用的 session resume token、完整 rated matchmaking wire workflow 尚未接入。賽後分析使用有限 cache，重啟後不保留。Heartbeat 尚未接入；子力不足使用保守的 material-based 判定，非完整 FIDE dead-position solver。TCP 尚無 TLS 或通用 request ID，適用開發／課程展示環境。
+此 Server checkpoint 以 guest login 與記憶體狀態為主。Guest Token Resume、Heartbeat 與 Global Player Directory 已接入；尚未接入註冊登入、DB 持久化、完整 rated workflow、遺失 direct/training gid 的恢復、錯過終局的補查及 active logout。賽後分析使用有限 cache，重啟後不保留。棋鐘不定頻推送；子力不足採保守 material-based 判定，非完整 FIDE dead-position solver。TCP 尚無 TLS、通用 request ID 或跨連線 event replay，適用可信開發／課程展示環境。
 
 第三方技術文件請見 `docs/`；使用系統安裝的 Stockfish（GPLv3），如另行散布引擎 binary 或其他第三方程式碼，應遵循各自授權。
 
 ---
 
-> 版本說明：依 `3f35d7b` 的既有基準、上傳的 Application 原始碼、本輪設計與開發者新版 WSL 測試 log 更新。新版 commit 與 Room/Game 最終原始碼未獨立核對；本次未重新執行 Server 測試。未列入尚未接入的 Client/DB 啟動方式。
+> 版本說明：依 Server `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee)、原始 README/Protocol/Checklist 與開發者測試結果更新；本次未獨立重跑測試。正式 Client ping/reconnect、DB 及跨機器驗收仍待完成。
