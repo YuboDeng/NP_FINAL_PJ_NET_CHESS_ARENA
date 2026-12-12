@@ -444,7 +444,8 @@ std::optional<game_snapshot> game_manager::get_game_snapshot(gameid gid) const {
         g.revision,
         g.training,
         g.draw_offer,
-        g.result
+        g.result,
+        g.game_started_at
     };
 }
 

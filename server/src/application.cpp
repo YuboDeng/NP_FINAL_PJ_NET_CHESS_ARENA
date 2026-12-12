@@ -3,9 +3,6 @@
 #include <ctime>
 #include <chrono>
 
-application::application(std::uint16_t port) : tcp_serv(port), stockfish(2) {}
-
-
 void application::handle_msg(connid id, const std::string &msg) {
     json response;
 
@@ -18,6 +15,15 @@ void application::handle_msg(connid id, const std::string &msg) {
                 {"type", "pong"},
                 {"success", true}
             };
+        }
+        else if (awaiting_db.count(id) && (type=="guest_login" || type=="resume")) {
+            response={{"type",type},{"success",false},{"error","request_pending"}};
+        }
+        else if (type=="login" || type=="register" || type=="get_profile" ||
+                 type=="get_history" || type=="get_record" || type=="get_leaderboard" ||
+                 type=="analyze_record" || type=="get_session_state" || type=="retry_storage") {
+            response=database_request(id,type,request);
+            if (response.is_null()) return; // ACK follows asynchronously
         }
         else if (type == "guest_login") response = handle_guest_login(id, request);
         else if (type == "resume") response = handle_resume(id, request);
@@ -50,6 +56,7 @@ void application::handle_msg(connid id, const std::string &msg) {
 
 
 void application::handle_disconnect(connid id) {
+    awaiting_db.erase(id);
     auto pid = sessions.disconnect(id);
 
     if (!pid.has_value()) return;
@@ -72,6 +79,7 @@ void application::handle_disconnect(connid id) {
 }
 
 void application::handle_tick() {
+    pump_storage();
     stockfish.tick();
     
     process_daily_arena();
@@ -208,6 +216,10 @@ json application::handle_authenticated(
     const std::string &type,
     const json &request
 ) {
+    if (pending_games.size() >= 128 && (type=="join_matchmaking" || type=="request_rematch" ||
+        type=="respond_rematch" || type=="create_training_game" ||
+        (type=="set_ready" && request.value("ready",false))))
+        return {{"type",type},{"success",false},{"error","storage_backlog"}};
     if (type == "logout") return handle_logout(s);
     else if (type == "create_room") return handle_create_room(s, request);
     else if (type == "list_rooms") return handle_list_rooms();
@@ -1826,7 +1838,7 @@ void application::settle_game(
 
     archive_game(*snapshot, *history);
 
-    // TODO: submit completed game record to DB Worker
+    remember_game(*snapshot, *history, rating, message);
 
     broadcast_game(*snapshot, serialize_game_state(*snapshot));
 
@@ -2341,11 +2353,14 @@ json application::handle_respond_rematch(const session &s, const json &request) 
 }
 
 void application::prepare_extra_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) {
+    FD_SET(database.fd(), &rset);
+    maxfdp1 = std::max(maxfdp1, database.fd()+1);
     stockfish.prepare_fdsets(rset, wset, maxfdp1);
 }
 
 void application::process_extra_events(const fd_set &rset, const fd_set &wset) {
     stockfish.process_events(rset, wset);
+    if (FD_ISSET(database.fd(), &rset)) database.dispatch();
 }
 
 void application::process_stockfish_results() {
@@ -2645,6 +2660,9 @@ json application::submit_assistance_job(
         };
     }
 
+    auto &used = training_usage[gid];
+    if (purpose == search_purpose::HINT) ++used.hints;
+    else ++used.evaluations;
     assistance_jobs.emplace(
         *id,
         assistance_job_state{
@@ -2888,7 +2906,8 @@ json application::handle_undo_move(const session &s, const json &request) {
         };
     }
 
-    // cancel outdated 
+    ++training_usage[gid].undos;
+    // cancel outdated
     cancel_ai_job(gid);
     cancel_assistance_jobs(gid);
 

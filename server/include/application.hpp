@@ -8,6 +8,9 @@
 #include "matchmaking.hpp"
 #include "rating.hpp"
 #include "stockfish.hpp"
+#include "db_worker.hpp"
+#include <memory>
+#include <unordered_set>
 
 struct rematch_state {
     playerid p1;
@@ -28,7 +31,27 @@ class application : public tcp_serv {
 
     std::unordered_map<gameid, rematch_state> rematches;
 
-    // authenciation 
+    // Persistence adapter. The session and rating cache remain event-loop owned.
+    DbWorker database;
+    std::unordered_set<connid> awaiting_db;
+    struct usage { int undos=0, hints=0, evaluations=0; };
+    std::unordered_map<gameid, usage> training_usage;
+    struct pending_game {
+        gameid gid;
+        std::shared_ptr<const netchess::db::GameRecord> record;
+        int attempts = 0;
+    };
+    std::deque<pending_game> pending_games;
+    bool writing = false;
+    timestamp next_save{};
+    std::string run_id;
+    json database_request(connid, const std::string&, const json&);
+    json session_state(const session&);
+    void remember_game(const game_snapshot&, const std::vector<move_record>&,
+                       const std::optional<rating_result>&, json&);
+    void pump_storage();
+    void stored_analysis(const session&, json&, std::size_t);
+    // authentication
     json handle_guest_login(connid id, const json &request);
     json handle_logout(const session &s);
     json handle_authenticated(
@@ -229,4 +252,5 @@ protected:
 
 public:
     application(std::uint16_t port);
+    ~application() override;
 };

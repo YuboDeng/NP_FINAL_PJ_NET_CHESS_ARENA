@@ -1,6 +1,7 @@
 #include "stockfish.hpp"
 
 #include <unistd.h>
+#include <cstdlib>
 #include <fcntl.h>
 #include <cerrno>
 #include <signal.h>
@@ -61,6 +62,8 @@ bool stockfish_manager::start_engine(engine_instance &engine) {
         return false;
     }
 
+    const char *engine_path = std::getenv("NETCHESS_STOCKFISH");
+    if (!engine_path || !*engine_path) engine_path="/usr/games/stockfish";
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -78,7 +81,7 @@ bool stockfish_manager::start_engine(engine_instance &engine) {
         close(from_engine[0]);
         close(from_engine[1]);
 
-        execl("/usr/games/stockfish", "stockfish", static_cast<char *>(nullptr));
+        execl(engine_path, "stockfish", static_cast<char *>(nullptr));
 
         _exit(127);
     }
