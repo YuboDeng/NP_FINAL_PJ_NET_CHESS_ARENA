@@ -2,6 +2,30 @@
 
 Network Programming Final Project · Group 10
 
+## Integrated desktop build
+
+This version combines the main server, the team's C++ client sources, the SQLite module and a new Qt 6 frontend. Start here on a Linux desktop or Ubuntu with WSLg. Run these commands in the repository root.
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config nlohmann-json3-dev libsqlite3-dev libssl-dev qt6-base-dev qmake6 fonts-dejavu-core stockfish python3
+make -C gui qt-info
+make -j2
+make test
+make demo
+```
+
+`make demo` starts one server and two GUI windows on port 8080. Use `make demo PLAYERS=3 PORT=8081` for a spectator. Register two different accounts. Re-enter each password and sign in. Pick 5 min and Rated on both windows, then click Find match. After the game, check Rankings and History. Use disposable passwords on a trusted network because the team TCP protocol runs without TLS.
+
+To run on separate hosts start `./server/server 8080` on one machine and `./gui/build/arena --host 127.0.0.1 --port 8080` on each client. Replace the loopback address with the server's reachable IPv4 address for remote clients. The server creates `netchess.sqlite3` in its working directory. Launch from the same directory each time or set `NETCHESS_DB` to an absolute file path. Use an existing writable parent directory.
+
+- [Part 3 protocol and integration](docs/PART3.md)
+- [SQLite API and schema](database/README.md)
+- [Qt client controls and dependencies](gui/README.md)
+- [Test coverage and demo checks](docs/PART3_TESTS.md)
+
+The sections below document the original server and its prior test history. For account, database and Qt behavior use the Part 3 documents above.
+
 NetChess Arena 是以 C++17 實作的多人西洋棋網路系統。Server 透過 TCP 與多個 Client 保持連線，提供房間、配對、觀戰及棋局管理，並整合 Stockfish，支援人機訓練、提示、局面評估與賽後分析。
 
 ## Features
@@ -14,7 +38,7 @@ NetChess Arena 是以 C++17 實作的多人西洋棋網路系統。Server 透過
 - **Session & reliability**：Guest Login/Resume Token、token rotation、60s reconnect retention、10s Client ping / 30s Server idle timeout；登入後可用 `list_players` 查詢在線玩家與觀戰資格。
 - **Event-driven networking**：nonblocking TCP、`select()` I/O multiplexing、NDJSON framing、非同步 Stockfish process pool。
 
-目前 Server 原始碼基準為 `main` commit [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee)（2026-12-10）。已核對最新 Port、Session Token、Heartbeat 與 Global Player Directory 實作；Server 可在不使用 DB 的情況下獨立啟動。129-case 本機回歸為 128 PASS / 0 FAIL / 1 SKIP；最新測試檔案共 133 cases，新增玩家列表測試由開發者回報 OK，尚無完整 133-case log。正式 Client/GUI 與 DB 整合不在此 Server 驗收聲明內。
+This integration uses the supplied `main` archive at `29b6fdcb`. See the master checklist for Part 3 verification. The dated reports below record earlier server milestones.
 
 ## Architecture
 
@@ -28,6 +52,8 @@ flowchart LR
     A <--> G[Game Manager]
     A <--> M[Matchmaking Manager]
     A <--> E[Rating Manager]
+    A <--> W[DB Worker]
+    W <--> D[(SQLite)]
     A <--> F[Stockfish Manager]
     F <-->|Nonblocking pipes / UCI| P[Stockfish processes]
 ```
@@ -42,7 +68,7 @@ Linux / WSL Ubuntu、C++17 compiler、GNU Make、Python 3（測試）、nlohmann
 
 ```bash
 sudo apt update
-sudo apt install build-essential nlohmann-json3-dev stockfish python3
+sudo apt install build-essential nlohmann-json3-dev libsqlite3-dev libssl-dev stockfish python3
 ```
 
 Stockfish 只需安裝在執行 Server 的主機；僅連線的 Client 不需安裝 Stockfish。
@@ -62,6 +88,8 @@ make build
 預期輸出 `Server initialized successfully on port 8080`。可用 `./server 8081` 指定 port（1–65535）；多個 process 的房間、棋局、session 不共享。`make`（預設 target）也會 build 並直接執行 Server；`make clean` 移除執行檔。Server 保持執行，再從另一個 terminal 啟動 Client 或測試。
 
 ## Client Integration
+
+Use [the Part 3 extensions](docs/PART3.md) for accounts, get_session_state, persistence events, rankings, replays and saved analysis.
 
 **[Client–Server Protocol 交接文件](docs/PROTOCOL.md)** 是 Client Developer 的主要入口，說明：
 
@@ -146,6 +174,12 @@ A102–A106 驗證 token、lobby/room game resume；A107–A109 驗證 ping、ti
 ```text
 README.md
 NETCHESS_MASTER_CHECKLIST.md
+Makefile             # Integrated build, test and demo
+database/            # SQLite API and tests
+client/              # Original team client sources
+gui/                 # Qt frontend, adapter and Qt tests
+tests/               # Cross-module TCP tests
+scripts/demo.py      # Local demo launcher
 server/
   include/           # Module interfaces
   src/               # Server implementation
@@ -164,10 +198,10 @@ docs/
 
 ## Current Limitations
 
-此 Server checkpoint 以 guest login 與記憶體狀態為主。Guest Token Resume、Heartbeat 與 Global Player Directory 已接入；尚未接入註冊登入、DB 持久化、完整 rated workflow、遺失 direct/training gid 的恢復、錯過終局的補查及 active logout。賽後分析使用有限 cache，重啟後不保留。棋鐘不定頻推送；子力不足採保守 material-based 判定，非完整 FIDE dead-position solver。TCP 尚無 TLS、通用 request ID 或跨連線 event replay，適用可信開發／課程展示環境。
+The server persists completed registered games, accounts and ratings. Live games, rooms, daily Arena statistics and pending saves are memory-resident. A process crash can lose work that has not committed. Reopen committed games from History after login. Return to the lobby before logging out. The original server uses conservative material checks and event-based clock updates. The TCP transport has no TLS, generic request ID or cross-connection event replay. Use a trusted test environment.
 
 第三方技術文件請見 `docs/`；使用系統安裝的 Stockfish（GPLv3），如另行散布引擎 binary 或其他第三方程式碼，應遵循各自授權。
 
 ---
 
-> 版本說明：依 Server `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee)、原始 README/Protocol/Checklist 與開發者測試結果更新；本次未獨立重跑測試。正式 Client ping/reconnect、DB 及跨機器驗收仍待完成。
+The current test procedure is in [PART3_TESTS.md](docs/PART3_TESTS.md).

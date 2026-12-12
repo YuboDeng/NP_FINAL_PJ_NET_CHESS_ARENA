@@ -218,37 +218,41 @@
 
 ## Database 與 Rating — C
 
+本分支在 Linux 執行 `make -C database test`、`python3 server/tests/test_rating.py`（10/10）、`python3 tests/test_part3.py`（5/5）通過。各 ID 對應案例見 [Part 3 測試表](docs/PART3_TESTS.md)。C-DB-12 已按模式分類並記錄輔助使用次數。ARENA 擂主資料目前限房間存續期間，銷毀後保存規則待 O-02 決定。
+
 | ID | 需求 | 實作 (I) | 測試 (T) |
 | --- | --- | :---: | :---: |
-| C-DB-01 | SQLite Schema 初始化、Migration／外鍵／Constraints、Prepared Statements、RAII 資源清理、永久儲存及重啟恢復。 | ☐ | ☐ |
-| C-DB-02 | 註冊／驗證／取得使用者；ASCII Username 3–20 字元，僅英文字母、數字、底線；不區分大小寫的唯一鍵，保留顯示時的原始拼寫。 | ☐ | ☐ |
-| C-DB-03 | 使用成熟的加鹽密碼雜湊及安全驗證；不存明文密碼、不自製密碼學；訪客與 AI 無註冊帳號資料列。 | ☐ | ☐ |
-| C-DB-04 | 獨立 Bullet/Blitz/Rapid Rating，初始值 1200；1 分鐘 Bullet、3/5 分鐘 Blitz、10 分鐘 Rapid；K-factor 依 Rating 及該類別對局數動態調整。 | ☐ | ☐ |
-| C-DB-05 | 僅兩位不同註冊玩家且選擇 Rated 才計分；Casual／訪客／AI 棋局均不更新 Elo。 | ☐ | ☐ |
-| C-DB-06 | 至少一位註冊玩家的棋局永久儲存，包括 AI Challenge、Assisted Practice 與訪客對註冊玩家；DB 分配獨立於 Runtime ID 的永久 ID；Training 不更新 Elo。 | ☐ | ☐ |
-| C-DB-07 | 儲存參賽者／名稱／類型、Game Context、Settings、初始 FEN、每 Ply UCI 與雙方棋鐘、最終棋鐘、Outcome/Reason、時間戳記；Practice 保存最後有效走法及 Undo/Hint/Evaluation 次數。 | ☐ | ☐ |
-| C-DB-08 | 棋局／棋步／Rating 使用原子交易；失敗 Rollback，永久冪等鍵支援重試；相同重試不重複更新 Elo。 | ☐ | ☐ |
-| C-DB-09 | 取得使用者／Rating／歷史／棋局／排行榜，穩定排序與分頁；正確隔離各 Rating 類別並回傳分數變化。 | ☐ | ☐ |
-| C-DB-10 | 提供給單一 Server DB Worker 的同步 API；一般業務失敗使用 optional/result，系統錯誤使用 exception；獨立 API 測試。 | ☐ | ☐ |
-| C-DB-11 | Memory-first Rating 的持久化介面：接收有序、版本化的結算及最新 Rating／Rated Game Count，原子寫入棋局與 Rating，冪等重試，防止舊更新覆蓋新值；支援 Pending Record 錯誤回報。 | ☐ | ☐ |
-| C-DB-12 | 區分 Multiplayer、AI Challenge、Assisted Practice 歷史與統計；保存有效棋譜及輔助使用次數；ARENA 統計持久化範圍依 O-02 確認。 | ☐ | ☐ |
+| C-DB-01 | SQLite Schema 初始化、Migration／外鍵／Constraints、Prepared Statements、RAII 資源清理、永久儲存及重啟恢復。 | ☑ | ☑ |
+| C-DB-02 | 註冊／驗證／取得使用者；ASCII Username 3–20 字元，僅英文字母、數字、底線；不區分大小寫的唯一鍵，保留顯示時的原始拼寫。 | ☑ | ☑ |
+| C-DB-03 | 使用成熟的加鹽密碼雜湊及安全驗證；不存明文密碼、不自製密碼學；訪客與 AI 無註冊帳號資料列。 | ☑ | ☑ |
+| C-DB-04 | 獨立 Bullet/Blitz/Rapid Rating，初始值 1200；1 分鐘 Bullet、3/5 分鐘 Blitz、10 分鐘 Rapid；K-factor 依 Rating 及該類別對局數動態調整。 | ☑ | ☑ |
+| C-DB-05 | 僅兩位不同註冊玩家且選擇 Rated 才計分；Casual／訪客／AI 棋局均不更新 Elo。 | ☑ | ☑ |
+| C-DB-06 | 至少一位註冊玩家的棋局永久儲存，包括 AI Challenge、Assisted Practice 與訪客對註冊玩家；DB 分配獨立於 Runtime ID 的永久 ID；Training 不更新 Elo。 | ☑ | ☑ |
+| C-DB-07 | 儲存參賽者／名稱／類型、Game Context、Settings、初始 FEN、每 Ply UCI 與雙方棋鐘、最終棋鐘、Outcome/Reason、時間戳記；Practice 保存最後有效走法及 Undo/Hint/Evaluation 次數。 | ☑ | ☑ |
+| C-DB-08 | 棋局／棋步／Rating 使用原子交易；失敗 Rollback，永久冪等鍵支援重試；相同重試不重複更新 Elo。 | ☑ | ☑ |
+| C-DB-09 | 取得使用者／Rating／歷史／棋局／排行榜，穩定排序與分頁；正確隔離各 Rating 類別並回傳分數變化。 | ☑ | ☑ |
+| C-DB-10 | 提供給單一 Server DB Worker 的同步 API；一般業務失敗使用 optional/result，系統錯誤使用 exception；獨立 API 測試。 | ☑ | ☑ |
+| C-DB-11 | Memory-first Rating 的持久化介面：接收有序、版本化的結算及最新 Rating／Rated Game Count，原子寫入棋局與 Rating，冪等重試，防止舊更新覆蓋新值；支援 Pending Record 錯誤回報。 | ☑ | ☑ |
+| C-DB-12 | 區分 Multiplayer、AI Challenge、Assisted Practice 歷史與統計；保存有效棋譜及輔助使用次數；ARENA 統計持久化範圍依 O-02 確認。 | ◐ | ◐ |
 
 ## 圖形化使用者介面（GUI）— C
 
+本分支使用 Qt 6 Widgets，`make -C gui test` 與 `python3 tests/gui_live.py` 通過。後者在 Linux 上以三個 Qt 視窗和真實 TCP 連線執行，使用 offscreen 平台。各 ID 的自動測試和手動驗收步驟見 [Part 3 測試表](docs/PART3_TESTS.md)。待驗收項目包含 WSLg 顯示、實際滑鼠操作、兩台電腦連線及尚未逐一操作的 UI 路徑。
+
 | ID | 需求 | 實作 (I) | 測試 (T) |
 | --- | --- | :---: | :---: |
-| C-GUI-01 | 選擇 GUI Framework/Build System；C++17 Linux/WSL/WSLg；可執行 GUI 並記錄相依套件。 | ☐ | ☐ |
-| C-GUI-02 | 登入／註冊／訪客／登出畫面，遮蔽密碼，顯示連線／強制登出／錯誤／重連回饋。 | ☐ | ☐ |
-| C-GUI-03 | 大廳房間列表／建立／公開加入／私人房主審核、時間與四種模式設定、配對／取消、在線狀態、房間及玩家搜尋、個人資料／歷史／排行榜。 | ☐ | ☐ |
-| C-GUI-04 | 房間座位、準備／取消準備、玩家／觀戰者／房主／狀態、房間聊天、再戰與離房控制。 | ☐ | ☐ |
-| C-GUI-05 | 互動式棋盤、拖曳棋子、棋盤方向、合法走法提示、升變選單、上一步棋／輪次、雙方棋鐘。 | ☐ | ☐ |
-| C-GUI-06 | Premove 顯示／取消、正式唯讀觀戰棋盤、中途加入；認輸／離座離房確認、和棋 Offer/Accept/Decline/Claim（含預定走法）、結果及結束原因。 | ☐ | ☐ |
-| C-GUI-07 | 歷史／回放 UI：上一步／下一步／跳轉、每步棋鐘、結果、PvP/AI/Practice 分類；分析進度／PV／分數／取消／錯誤。 | ☐ | ☐ |
-| C-GUI-08 | 網路／DB／AI 工作期間 GUI 保持流暢；透過 Client Interface 運作，不另建權威棋局狀態或直接操作網路。 | ☐ | ☐ |
-| C-GUI-09 | Mock View State/Logic 測試及手動 GUI 情境；與 B 整合並驗證實際 Server 工作流程。 | ☐ | ☐ |
-| C-GUI-10 | Interactive Spectating UI：Live/Analysis 切換、歷史局面選擇、自由分析棋盤、Undo/Redo、Return to Live；清楚標示副本而非正式棋局。 | ☐ | ☐ |
-| C-GUI-11 | Training Camp 入口、Challenge/Practice 選擇、AI 難度、顏色、時間控制／不限時、再戰；Practice 顯示 Undo、Hint、Evaluation 及搜尋／棋鐘恢復，Challenge 不提供輔助。 | ☐ | ☐ |
-| C-GUI-12 | 四種模式、房主指派／轉讓、私人申請審核、Queue 狀態、ARENA 擂主與統計；顯示斷線、Ready、Rating/儲存狀態，確認主動離開對弈將認輸。 | ☐ | ☐ |
+| C-GUI-01 | 選擇 GUI Framework/Build System；C++17 Linux/WSL/WSLg；可執行 GUI 並記錄相依套件。 | ☑ | ◐ |
+| C-GUI-02 | 登入／註冊／訪客／登出畫面，遮蔽密碼，顯示連線／強制登出／錯誤／重連回饋。 | ☑ | ◐ |
+| C-GUI-03 | 大廳房間列表／建立／公開加入／私人房主審核、時間與四種模式設定、配對／取消、在線狀態、房間及玩家搜尋、個人資料／歷史／排行榜。 | ☑ | ◐ |
+| C-GUI-04 | 房間座位、準備／取消準備、玩家／觀戰者／房主／狀態、房間聊天、再戰與離房控制。 | ☑ | ◐ |
+| C-GUI-05 | 互動式棋盤、拖曳棋子、棋盤方向、合法走法提示、升變選單、上一步棋／輪次、雙方棋鐘。 | ☑ | ◐ |
+| C-GUI-06 | Premove 顯示／取消、正式唯讀觀戰棋盤、中途加入；認輸／離座離房確認、和棋 Offer/Accept/Decline/Claim（含預定走法）、結果及結束原因。 | ☑ | ◐ |
+| C-GUI-07 | 歷史／回放 UI：上一步／下一步／跳轉、每步棋鐘、結果、PvP/AI/Practice 分類；分析進度／PV／分數／取消／錯誤。 | ☑ | ◐ |
+| C-GUI-08 | 網路／DB／AI 工作期間 GUI 保持流暢；透過 Client Interface 運作，不另建權威棋局狀態或直接操作網路。 | ☑ | ◐ |
+| C-GUI-09 | Mock View State/Logic 測試及手動 GUI 情境；與 B 整合並驗證實際 Server 工作流程。 | ◐ | ◐ |
+| C-GUI-10 | Interactive Spectating UI：Live/Analysis 切換、歷史局面選擇、自由分析棋盤、Undo/Redo、Return to Live；清楚標示副本而非正式棋局。 | ☑ | ☑ |
+| C-GUI-11 | Training Camp 入口、Challenge/Practice 選擇、AI 難度、顏色、時間控制／不限時、再戰；Practice 顯示 Undo、Hint、Evaluation 及搜尋／棋鐘恢復，Challenge 不提供輔助。 | ☑ | ◐ |
+| C-GUI-12 | 四種模式、房主指派／轉讓、私人申請審核、Queue 狀態、ARENA 擂主與統計；顯示斷線、Ready、Rating/儲存狀態，確認主動離開對弈將認輸。 | ☑ | ◐ |
 
 ## 團隊編譯、整合與測試 — 全員
 
@@ -260,7 +264,7 @@
 | ALL-04 | 網路測試：並行 Client、分段／黏包、Partial Write、EOF/fd 重用、慢速讀取者、無效／超長訊息。 | ◐ | ◐ |
 | ALL-05 | Session 測試：登入／訪客／重複登入／強制登出、每連線唯一身分、Heartbeat、期限前後重連、棋鐘持續計時、過期非同步結果。 | ◐ | ◐ |
 | ALL-06 | 房間／棋局測試：多個獨立並行房間、私人房間、配對競爭、合法／非法棋步、所有特殊棋規、觀戰、再戰、超時及和棋。 | ◐ | ◐ |
-| ALL-07 | DB 測試：不區分大小寫的唯一性、錯誤帳密／Injection、Dynamic Elo 門檻、回放棋鐘、Rollback、重複儲存及重啟後持久性。 | ☐ | ☐ |
+| ALL-07 | DB 測試：不區分大小寫的唯一性、錯誤帳密／Injection、Dynamic Elo 門檻、回放棋鐘、Rollback、重複儲存及重啟後持久性。 參見 [DB 與 TCP 測試](docs/PART3_TESTS.md)。 | ☑ | ☑ |
 | ALL-08 | Engine 測試：Handshake、難度／分析、Pipe 部分讀寫、取消、超時／崩潰、並行工作、進程清理及過期 bestmove。 | ◐ | ◐ |
 | ALL-09 | 端對端整合：多個 GUI Client、帳號／大廳／配對、即時對弈、聊天、觀戰、重連、歷史／回放／Rating、AI 與分析。 | ☐ | ☐ |
 | ALL-10 | 期末 Demo、可重現安裝／編譯／執行、測試結果、README 及已知限制；Git 不提交機密或編譯產物；初期不要求 CI。 | ◐ | ◐ |
