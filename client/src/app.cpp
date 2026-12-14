@@ -57,8 +57,34 @@ bool App::do_connect() {
     note("connected to " + opt.host + ":" + std::to_string(opt.port));
     want_connected = true;
     reconnect_attempt = 0;
-    if (!st.username.empty()) send({{"type", "guest_login"}, {"username", st.username}});
+    last_ping = Clock::now();
+    resume_tries = 0;
+    resume_retry_at = {};
+    login_or_resume();
     return true;
+}
+
+// After (re)connecting: take the old session back if we have a token, else log in.
+void App::login_or_resume() {
+    if (!resume_token.empty()) {
+        note("resuming session");
+        send({{"type", "resume"}, {"resume_token", resume_token}});
+    } else if (!st.username.empty()) {
+        send({{"type", "guest_login"}, {"username", st.username}});
+    }
+}
+
+// Server-side Stockfish jobs die with the connection.
+void App::clear_server_jobs() {
+    srv_hint_job.reset();
+    srv_eval_job.reset();
+    srv_hint_ack = srv_eval_ack = false;
+    if (server_analysis) {
+        srv_analysis_job.reset();
+        server_analysis = false;
+        analyzer.stop();
+        note("server analysis interrupted by the disconnect (run analyze again)");
+    }
 }
 
 void App::on_disconnect(const string &why) {
@@ -67,6 +93,7 @@ void App::on_disconnect(const string &why) {
     if (st.game && !st.game->finished()) resume_gid = st.game->gid;
     net.close();
     st.reset_session();
+    clear_server_jobs();
     if (want_connected && opt.reconnect) {
         reconnect_attempt = 0;
         next_reconnect = Clock::now() + std::chrono::seconds(1);
@@ -114,15 +141,48 @@ void App::after_update(const Update &u) {
 }
 
 void App::handle_server(const json &m) {
-    if (opt.print_json) out("<< " + m.dump());
     string type = m.value("type", string());
+    if (type == "pong") {  // heartbeat ACK, not shown
+        if (wait_type == "pong") wait_type.clear();
+        return;
+    }
+    if (opt.print_json) out("<< " + m.dump());
     Update u = st.apply(m);
 
     if (type == "guest_login" && m.value("success", false)) {
-        if (resume_gid) {
-            // The server gives a new pid after reconnecting, so this only works for
-            // spectating or if the server later supports session resume.
-            send({{"type", "get_game_state"}, {"gid", *resume_gid}});
+        resume_token = m.value("resume_token", string());
+        resume_gid.reset();  // a new pid cannot take over the old game
+    }
+    if (type == "resume") {
+        if (m.value("success", false)) {
+            resume_token = m.value("resume_token", string());
+            resume_tries = 0;
+            // A room game comes back through room_state; direct and training games
+            // have to be asked for with the gid we kept.
+            if (resume_gid && !st.rid) send({{"type", "get_game_state"}, {"gid", *resume_gid}});
+            resume_gid.reset();
+        } else if (m.value("error", string()) == "resume_failed") {
+            // The server may not have noticed the old connection is gone yet: retry a few
+            // times, then give up and log in as a new guest.
+            if (++resume_tries < 3) {
+                resume_retry_at = Clock::now() + std::chrono::seconds(2 * resume_tries);
+                note("will retry resume in " + std::to_string(2 * resume_tries) + "s");
+            } else {
+                resume_token.clear();
+                resume_gid.reset();
+                note("cannot resume the old session, logging in again");
+                login_or_resume();
+            }
+        }
+    }
+    if (type == "logout" && m.value("success", false)) resume_token.clear();
+    if (type == "list_players" && m.value("success", false)) {
+        for (const auto &p : st.players) {
+            std::uint64_t ppid = p.value("pid", std::uint64_t(0));
+            string extra;
+            if (p.value("spectatable", false)) extra = p.value("requires_approval", false) ? "  watchable (private)" : "  watchable";
+            out("  player " + std::to_string(ppid) + "  " + p.value("username", string()) + "  " +
+                p.value("status", string()) + extra + (st.pid && *st.pid == ppid ? "  (you)" : ""));
         }
     }
     if (type == "list_rooms" && m.value("success", true)) {
@@ -333,6 +393,7 @@ void App::print_help() {
                              game against the server's Stockfish
   hint   eval   undo   cancel   (assisted training: done by the server; offline/spectating: local engine)
   analyze [local|stop]       after a game: server analysis for its players, else local Stockfish
+  players                    online players (spectate <pid> to watch one)
   spectate <pid>             watch a player's room game      mode <casual|manual|arena|rotation>  (room owner)
   eval on|off   bot <1-8>|off   (local engine)
   ai [level 1-8] [white|black]    ai off     (offline game vs Stockfish, no server needed)
@@ -380,6 +441,7 @@ void App::handle_line(const string &raw) {
         send({{"type", "guest_login"}, {"username", a[0]}});
     } else if (cmd == "logout") send({{"type", "logout"}});
     else if (cmd == "rooms") send({{"type", "list_rooms"}});
+    else if (cmd == "players") send({{"type", "list_players"}});
     else if (cmd == "create") {
         json m{{"type", "create_room"}, {"name", a.size() > 0 ? a[0] : "room"},
                {"minutes", a.size() > 1 ? std::stoi(a[1]) : 5}, {"mode", a.size() > 2 ? a[2] : "casual"},
@@ -596,6 +658,15 @@ bool App::step(int timeout_ms, int extra_fd, bool *extra_ready) {
         last_cmd = now;
     }
     if (quit) return false;
+
+    if (net.connected() && now - last_ping >= ping_interval) {
+        last_ping = now;
+        if (!net.send({{"type", "ping"}})) on_disconnect(net.error());
+    }
+    if (net.connected() && resume_retry_at != Clock::time_point{} && now >= resume_retry_at && !st.pid) {
+        resume_retry_at = {};
+        if (!resume_token.empty()) send({{"type", "resume"}, {"resume_token", resume_token}});
+    }
 
     if (!net.connected() && want_connected && opt.reconnect && now >= next_reconnect &&
         next_reconnect != Clock::time_point{}) {

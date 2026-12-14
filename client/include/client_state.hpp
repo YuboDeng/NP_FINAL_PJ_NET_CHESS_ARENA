@@ -64,6 +64,7 @@ public:
     std::optional<std::uint64_t> rid;
     json room = nullptr;
     json rooms = json::array();
+    json players = json::array();   // last list_players snapshot
     bool in_matchmaking = false;
 
     // ---- game

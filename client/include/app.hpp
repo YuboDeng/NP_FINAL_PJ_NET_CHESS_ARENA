@@ -88,6 +88,13 @@ public:
     int reconnect_attempt = 0;
     Clock::time_point next_reconnect{};
     std::optional<std::uint64_t> resume_gid;
+    std::string resume_token;             // latest token from guest_login / resume (rotates)
+    int resume_tries = 0;
+    Clock::time_point resume_retry_at{};
+
+    // heartbeat: the server drops connections that send nothing for 30 s
+    static constexpr std::chrono::seconds ping_interval{10};
+    Clock::time_point last_ping{};
 
     // engine use while online
     int bot_level = 0;  // 0 = off
@@ -117,6 +124,8 @@ public:
     bool do_connect();
     void on_disconnect(const std::string &why);
     void send(const json &m);
+    void login_or_resume();
+    void clear_server_jobs();
     void handle_server(const json &m);
     void handle_line(const std::string &line);
     void handle_engine(const EngineResult &r);

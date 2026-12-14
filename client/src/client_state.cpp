@@ -111,6 +111,14 @@ void ClientState::on_game_state(const json &m, Clock::time_point now, Update &u,
     std::string fen = m.value("fen", std::string());
 
     bool fresh = !game || game->gid != *gid;
+    if (fresh && last_finished && last_finished->gid == *gid && !last_finished->finished()) {
+        // A game cut off by a disconnect, sent again after the session was resumed.
+        game = *last_finished;
+        last_finished.reset();
+        last_finished_gid.reset();
+        fresh = false;
+        u.notes.push_back("game " + std::to_string(*gid) + " restored");
+    }
     if (fresh) {
         // A game we already saw finish can be re-sent (game_finished then nothing); keep it.
         if (last_finished && last_finished->gid == *gid && !finished_event) return;
@@ -257,6 +265,12 @@ Update ClientState::apply(const json &msg, Clock::time_point now) {
     if (type == "guest_login") {
         pid = opt_u64(msg, "pid");
         u.notes.push_back("logged in, pid=" + (pid ? std::to_string(*pid) : std::string("?")));
+    } else if (type == "resume") {
+        pid = opt_u64(msg, "pid");
+        username = msg.value("username", username);
+        u.notes.push_back("session resumed, pid=" + (pid ? std::to_string(*pid) : std::string("?")));
+    } else if (type == "list_players") {
+        players = msg.value("players", json::array());
     } else if (type == "logout") {
         reset_session();
     } else if (type == "list_rooms") {
