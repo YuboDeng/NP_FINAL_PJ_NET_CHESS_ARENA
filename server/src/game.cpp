@@ -54,6 +54,14 @@ std::optional<gameid> game_manager::create_training_game(
     int minutes,
     const training_settings &training_setting
 ) {
+    if (training_setting.difficulty < 0 ||
+        training_setting.difficulty > 20)
+        return std::nullopt;
+    
+    if (training_setting.mode != training_mode::CHALLENGE &&
+        training_setting.mode != training_mode::ASSISTED)
+        return std::nullopt;
+
     if (minutes != 0 && minutes != 1 &&
         minutes != 3 && minutes != 5 &&
         minutes != 10)
@@ -177,9 +185,8 @@ void game_manager::check_board_result(game &g) {
             bool white_loses = g.board.sideToMove() == chess::Color::WHITE;
 
             g.result = game_result{
-                white_loses
-                    ? game_outcome::BLACK_WIN
-                    : game_outcome::WHITE_WIN,
+                white_loses? 
+                    game_outcome::BLACK_WIN : game_outcome::WHITE_WIN,
                 game_end_reason::CHECKMATE
             };
         }
@@ -193,7 +200,9 @@ void game_manager::check_board_result(game &g) {
         return;
     }
 
-    if (g.board.isInsufficientMaterial()) {
+    if (has_insufficient_material(g.board, chess::Color::WHITE) &&
+        has_insufficient_material(g.board, chess::Color::BLACK)) {
+
         g.result = game_result{
             game_outcome::DRAW,
             game_end_reason::INSUFFICIENT_MATERIAL
@@ -240,7 +249,8 @@ bool game_manager::resign(gameid gid, playerid pid) {
 
     if (g->white != pid && g->black != pid) return false;
 
-    bool white_resigns = g->white == pid;
+    chess::Color winner = g->white == pid ? 
+        chess::Color::BLACK : chess::Color::WHITE;
 
     timestamp now = std::chrono::steady_clock::now();
 
@@ -251,9 +261,10 @@ bool game_manager::resign(gameid gid, playerid pid) {
     g->draw_offer.reset();
 
     g->result = game_result{
-        white_resigns
-            ? game_outcome::BLACK_WIN
-            : game_outcome::WHITE_WIN,
+        has_insufficient_material(g->board, winner)? 
+            game_outcome::DRAW : winner == chess::Color::WHITE? 
+            game_outcome::WHITE_WIN : game_outcome::BLACK_WIN,
+    
         game_end_reason::RESIGNATION
     };
 
@@ -581,14 +592,16 @@ void game_manager::update_clock(game &g, timestamp now) {
 bool game_manager::settle_timeout(game &g, timestamp now) {
     if (!is_timeout(g, now)) return false;
 
-    bool white_turn = g.board.sideToMove() == chess::Color::WHITE;
+    chess::Color winner = ~g.board.sideToMove();
 
     update_clock(g, now);
 
     g.result = game_result{
-        white_turn
-            ? game_outcome::BLACK_WIN
-            : game_outcome::WHITE_WIN,
+        has_insufficient_material(g.board, winner)? 
+        game_outcome::DRAW
+            : winner == chess::Color::WHITE?
+                game_outcome::WHITE_WIN : game_outcome::BLACK_WIN,
+
         game_end_reason::TIMEOUT
     };
 
@@ -609,4 +622,51 @@ std::chrono::milliseconds game_manager::get_remaining_time(const game &g, timest
     if (elapsed >= remaining) return std::chrono::milliseconds(0);
 
     return remaining - std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
+}
+
+bool game_manager::has_insufficient_material(
+    const chess::Board &board,
+    chess::Color color
+) const {
+    using chess::PieceType;
+
+    // pawn, rook or queen
+    if (board.pieces(PieceType::PAWN, color) ||
+        board.pieces(PieceType::ROOK, color) ||
+        board.pieces(PieceType::QUEEN, color))
+        return false;
+
+    // knight
+    if (board.pieces(PieceType::KNIGHT, color)) {
+        if (board.us(color).count() > 2) return false;
+
+        chess::Color opponent = ~color;
+
+        return !board.pieces(PieceType::PAWN, opponent) &&
+               !board.pieces(PieceType::KNIGHT, opponent) &&
+               !board.pieces(PieceType::BISHOP, opponent) &&
+               !board.pieces(PieceType::ROOK, opponent);
+    }
+
+    // bishop
+    if (board.pieces(PieceType::BISHOP, color)) {
+        if (board.pieces(PieceType::PAWN) ||
+            board.pieces(PieceType::KNIGHT))
+            return false;
+
+        auto bishops = board.pieces(PieceType::BISHOP);
+
+        chess::Square first(bishops.pop());
+
+        while (bishops) {
+            chess::Square sq(bishops.pop());
+
+            if (!chess::Square::same_color(first, sq)) return false;
+        }
+
+        return true;
+    }
+
+    // bare king
+    return true;
 }

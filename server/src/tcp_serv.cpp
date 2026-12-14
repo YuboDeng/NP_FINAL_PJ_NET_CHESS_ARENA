@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <strings.h>
 #include <sys/select.h>
+#include <stdexcept>
 
 using SA = sockaddr;
 
@@ -17,6 +18,14 @@ tcp_serv::tcp_serv(std::uint16_t port) {
         throw std::system_error(
             errno, std::generic_category(), "socket"
         );
+
+    if (listenfd >= FD_SETSIZE) {
+        close(listenfd);
+        
+        throw std::runtime_error(
+            "Listener exceeds FD_SETSIZE"
+        );
+    }    
 
     int opt = 1;
 
@@ -72,7 +81,26 @@ tcp_serv::tcp_serv(std::uint16_t port) {
             err, std::generic_category(), "fcntl F_SETFL"
         );
     }
+
+    if ((flags = fcntl(listenfd, F_GETFD, 0)) == -1) {
+        int err = errno;
+        close(listenfd);
+    
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_GETFD"
+        );
+    }
+    
+    if (fcntl(listenfd, F_SETFD, flags | FD_CLOEXEC) == -1) {
+        int err = errno;
+        close(listenfd);
+    
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_SETFD"
+        );
+    }
 }
+
 
 tcp_serv::~tcp_serv() {
     for (auto &[id, conn] : connections) close(conn.connfd);
@@ -103,6 +131,8 @@ void tcp_serv::run() {
             if (conn.connfd >= maxfdp1) maxfdp1 = conn.connfd + 1;
         }
 
+        prepare_extra_fdsets(rset, wset, maxfdp1);
+
         timeval timeout{1, 0};
 
         if ((n = select(maxfdp1, &rset, &wset, nullptr, &timeout)) < 0) {
@@ -114,9 +144,14 @@ void tcp_serv::run() {
             );
         }
 
+        if (n > 0) process_extra_events(rset, wset);
+
         handle_tick();
 
-        if (n == 0) continue;
+        if (n == 0) {
+            check_heartbeat_timeout();
+            continue;
+        }
 
         for (auto &[id, conn] : connections) {
             if (conn.closing) continue;
@@ -133,6 +168,8 @@ void tcp_serv::run() {
         }
 
         if (FD_ISSET(listenfd, &rset)) accept_connections();
+        
+        check_heartbeat_timeout();
     }
 }
 
@@ -152,6 +189,11 @@ void tcp_serv::accept_connections() {
         );
     }
 
+    if (connfd >= FD_SETSIZE) {
+        close(connfd);
+        return;
+    }
+    
     int flags;
 
     if ((flags = fcntl(connfd, F_GETFL, 0)) == -1) {
@@ -172,6 +214,24 @@ void tcp_serv::accept_connections() {
         );
     }
 
+    if ((flags = fcntl(connfd, F_GETFD, 0)) == -1) {
+        int err = errno;
+        close(connfd);
+
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_GETFD"
+        );
+    }
+
+    if (fcntl(connfd, F_SETFD, flags | FD_CLOEXEC) == -1) {
+        int err = errno;
+        close(connfd);
+
+        throw std::system_error(
+            err, std::generic_category(), "fcntl F_SETFD"
+        );
+    }
+
     connid id = curr_id++;
 
     connections.emplace(id, connection{id, connfd, "", ""});
@@ -184,6 +244,10 @@ bool tcp_serv::handle_readable(connection &conn) {
 
     if (n > 0) {
         conn.rx_buffer.append(buf, n);
+        
+        // limit size of buf
+        if (conn.rx_buffer.size() > 1024 * 1024) return false;
+        
         process_buf(conn);
 
         return true;
@@ -242,6 +306,15 @@ bool tcp_serv::prepare_msg(connid id, const std::string &msg) {
 
     if (conn.closing) return false;
 
+    constexpr std::size_t max_tx_bytes = 4 * 1024 * 1024;
+
+    if (msg.size() > max_tx_bytes - conn.tx_buffer.size()) {
+
+        conn.closing = true;
+
+        return false;
+    }
+
     conn.tx_buffer.append(msg);
 
     return true;
@@ -274,5 +347,25 @@ void tcp_serv::cleanup_connections() {
         it = connections.erase(it);
 
         handle_disconnect(id);
+    }
+}
+
+void tcp_serv::mark_activity(connid id) {
+    auto it = connections.find(id);
+
+    if (it == connections.end()) return;
+
+    if (it->second.closing) return;
+
+    it->second.last_seen = std::chrono::steady_clock::now();
+}
+
+void tcp_serv::check_heartbeat_timeout() {
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto &[id, conn] : connections) {
+        if (conn.closing) continue;
+
+        if (now - conn.last_seen >= heartbeat_timeout) request_disconnect(id);
     }
 }

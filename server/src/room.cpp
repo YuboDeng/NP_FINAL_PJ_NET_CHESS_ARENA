@@ -281,7 +281,8 @@ bool room_manager::finish_game(
     roomid rid,
     gameid gid,
     std::optional<playerid> winner,
-    bool aborted
+    bool aborted,
+    std::optional<playerid> departing_player
 ) {
     room *r = find_room_by_rid(rid);
 
@@ -290,6 +291,8 @@ bool room_manager::finish_game(
     if (winner && !r->players.count(*winner)) return false;
     if (aborted && winner) return false;
 
+    if (departing_player && !r->players.count(*departing_player)) return false;
+
     r->current_game.reset();
 
     if (!aborted) {
@@ -297,16 +300,26 @@ bool room_manager::finish_game(
             update_arena_stats(*r, *winner);
 
             for (auto it = r->players.begin(); it != r->players.end();) {
+
                 if (it->first != *winner) it = r->players.erase(it);
                 else it++;
             }
         }
         else if (r->mode == room_mode::ROTATION) {
-            for (const auto &[pid, ready] : r->players)
+            for (const auto &[pid, ready] : r->players) {
+
+                if (departing_player == pid) continue;
+
                 r->waiting_queue.emplace_back(pid);
+            }
 
             r->players.clear();
         }
+    }
+
+    if (departing_player) {
+        r->players.erase(*departing_player);
+        reset_champion(*r, *departing_player);
     }
 
     for (auto &[pid, ready] : r->players) ready = false;
@@ -488,4 +501,22 @@ room_manager::get_room_snapshot(roomid rid) const {
         std::vector<playerid>(r.waiting_queue.begin(), r.waiting_queue.end()),
         get_arena_stats(rid)
     };
+}
+
+bool room_manager::change_room_mode(roomid rid, room_mode mode) {
+    room *r = find_room_by_rid(rid);
+
+    if (r == nullptr) return false;
+    if (r->current_game.has_value()) return false;
+    if (r->mode == room_mode::ARENA) return false;
+    if (r->mode == mode) return false;
+
+    r->mode = mode;
+
+    r->players.clear();
+    r->waiting_queue.clear();
+
+    if (mode == room_mode::ARENA) r->arena = arena_stats{};
+
+    return true;
 }

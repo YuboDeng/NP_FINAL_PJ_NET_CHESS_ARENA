@@ -7,6 +7,7 @@
 #include "game.hpp"
 #include "matchmaking.hpp"
 #include "rating.hpp"
+#include "stockfish.hpp"
 
 struct rematch_state {
     playerid p1;
@@ -23,6 +24,7 @@ class application : public tcp_serv {
     game_manager games;
     matchmaking_manager matchmaking;
     rating_manager ratings;
+    stockfish_manager stockfish;
 
     std::unordered_map<gameid, rematch_state> rematches;
 
@@ -34,6 +36,8 @@ class application : public tcp_serv {
         const std::string &type,
         const json &request
     );
+    json handle_list_players();
+    json handle_resume(connid id, const json &request);
 
     // room handlers
     json handle_create_room(const session &s, const json &request);
@@ -41,6 +45,8 @@ class application : public tcp_serv {
     json handle_join_room(const session &s, const json &request);
     json handle_leave_room(const session &s);
     json handle_get_room_state(const session &s);
+    json handle_change_room_mode(const session &s, const json &request);
+    json handle_spectate_player(const session &s, const json &request);
 
     // private room handler
     json handle_request_join_room(const session &s, const json &request);
@@ -70,6 +76,7 @@ class application : public tcp_serv {
     json handle_offer_draw(const session &s, const json &request);
     json handle_respond_draw(const session &s, const json &request);
     json handle_claim_draw(const session &s, const json &request);
+    json handle_undo_move(const session &s, const json &request);
 
     // matchmaking handlers
     json handle_join_matchmaking(const session &s, const json &request);
@@ -80,9 +87,20 @@ class application : public tcp_serv {
     json handle_request_rematch(const session &s, const json &request);
     json handle_respond_rematch(const session &s, const json &request);
 
+    // stockfish handlers
+    json handle_request_hint(const session &s, const json &request);
+    json handle_request_evaluation(const session &s, const json &request);
+    json submit_assistance_job(const session &s, const json &request, search_purpose purpose);
+    json handle_create_training_game(const session &s, const json &request);
+    json handle_cancel_assistance(const session &s, const json &request);
+   
+    // post game handlers
+    json handle_request_post_game_analysis(const session &s, const json &request);
+    json handle_cancel_post_game_analysis(const session &s, const json &request);
+    
     // cross manager handler 
     void try_start_room_game(roomid rid);
-    void settle_game(gameid gid);
+    void settle_game(gameid gid, std::optional<playerid> departing_player = std::nullopt);
     void fill_online_seats(roomid rid);
     void process_matchmaking();
 
@@ -105,9 +123,11 @@ class application : public tcp_serv {
     static std::string game_outcome_to_string(game_outcome outcome);
     static std::string game_end_reason_to_string(game_end_reason reason);
     static std::string move_result_to_string(move_result result);
+    static std::string search_status_to_string(search_status status); // stockfish 
 
     json serialize_room_state(const room_snapshot &snapshot) const;
     json serialize_game_state(const game_snapshot &snapshot) const;
+    static json serialize_search_info(const search_info &info, bool white_turn);
 
     // rematch 
     bool can_rematch(const rematch_state &r);
@@ -119,10 +139,93 @@ class application : public tcp_serv {
     std::string last_arena_date = get_arena_date();
 
     void process_daily_arena();
+
+    // stockfish integration
+    void process_stockfish_results();
+    void handle_ai_move_result(const search_result &result);
+    void handle_assistance_result(const search_result &result);
+    void handle_post_game_analysis_result(const search_result &result);
+
+    // stockfish job tracking
+
+    struct ai_job_state {
+        jobid id;
+        std::uint64_t revision;
+    };
+
+    std::unordered_map<gameid, ai_job_state> ai_jobs;
+
+    // AI move management
+
+    static bool is_ai_turn(const game_snapshot &snapshot);
+
+    void try_submit_ai_move(gameid gid);
+
+    void cancel_ai_job(gameid gid);
+
+    void fail_ai_game(gameid gid, const std::string &error);
+        
+
+    // assistance job tracking
+
+    struct assistance_job_state {
+        gameid gid;
+        playerid requester;
+        std::uint64_t revision;
+        search_purpose purpose;
+
+        bool cancel_requested = false;
+    };
+
+    std::unordered_map<jobid, assistance_job_state> assistance_jobs;
+
+    void cancel_assistance_jobs(gameid gid);
+
+    // in mem storage(waiting for db to fin)
+    struct completed_game {
+        gameid gid;
+
+        std::optional<playerid> white;
+        std::optional<playerid> black;
+
+        std::uint64_t revision;
+
+        std::vector<std::string> moves;
+    };
+
+    std::deque<completed_game> completed_games;
+
+    static constexpr std::size_t max_completed_games = 128;
+
+    void archive_game(
+        const game_snapshot &snapshot,
+        const std::vector<move_record> &history
+    );
+    
+    const completed_game *find_completed_game(gameid gid) const;
+
+    // Post-game analysis tracking
+
+    struct post_game_job_state {
+        gameid gid;
+        playerid requester;
+
+        std::uint64_t revision;
+
+        std::size_t ply;
+
+        bool cancel_requested = false;
+    };
+
+    std::unordered_map<jobid, post_game_job_state> post_game_jobs;
 protected:
     void handle_msg(connid id, const std::string &msg) override;
     void handle_disconnect(connid id) override;
     void handle_tick() override;
+
+    // stockfish hook
+    void prepare_extra_fdsets(fd_set &rset, fd_set &wset, int &maxfdp1) override;
+    void process_extra_events(const fd_set &rset, const fd_set &wset) override;
 
 public:
     application(std::uint16_t port);

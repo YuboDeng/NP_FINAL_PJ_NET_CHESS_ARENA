@@ -1,40 +1,110 @@
-"""NetChess Arena application integration tests (server must be running)."""
+#!/usr/bin/env python3
+"""NetChess Arena unified application and robustness tests (standard library only).
 
+Start a fresh disposable local development server before running this suite.
+  python3 tests/test_application.py -v
+  python3 tests/test_application.py -v -f --server-pid PID
+  python3 tests/test_application.py -v --slow
+  python3 tests/test_application.py -v -k crash --server-pid PID
+
+--server-pid enables local Linux/WSL process fault injection and FD saturation.
+Never point these tests at a shared or production server.
+Original exact-order regression tests and asynchronous integration tests are
+kept separate to preserve both kinds of assertions.
+Phase 1 adds A93-A101 and F24; Session Token adds A102-A106.
+Heartbeat adds A107-A109; A108/A109 require --slow (real 30-second timeout).
+Session token integration adds A102-A106.
+"""
+
+import argparse
+from collections import deque
 import json
+import re
+import signal
+import sys
+import uuid
+from pathlib import Path
 import os
 import select
 import socket
 import time
+import threading
 import unittest
 
 HOST = "127.0.0.1"
 PORT = 8080
 TIMEOUT = 5
+ASYNC_TIMEOUT = 45.0
+SLOW = False
+TRACE = False
+SERVER_PID = None
+START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+UCI = re.compile(r'^[a-h][1-8][a-h][1-8][qrbn]?$')
 
 
 def frame(request):
     return (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+class Keepalive:
+    """Opt-in test-only ping sender; the test thread remains the sole reader."""
+    def __init__(self, sock, send_lock):
+        self.sock = sock
+        self.send_lock = send_lock
+        self.stop = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if self.thread is not None:
+            return
+        def run():
+            while not self.stop.wait(10):
+                try:
+                    with self.send_lock:
+                        if self.stop.is_set():
+                            return
+                        self.sock.sendall(frame({'type': 'ping'}))
+                except OSError:
+                    return  # EOF/timeout will be detected by the test reader.
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None:
+            # No concurrent ping may remain after the socket is closed.
+            self.thread.join(timeout=1)
+
+    def is_pong(self, msg):
+        return self.thread is not None and msg == {'type': 'pong', 'success': True}
+
+
 class Client:
     def __init__(self):
         self.sock = socket.create_connection((HOST, PORT), timeout=TIMEOUT)
         self.reader = self.sock.makefile("rb")
+        self.send_lock = threading.Lock()
+        self.keepalive = Keepalive(self.sock, self.send_lock)
 
     def close(self):
+        self.keepalive.close()
         self.reader.close()
         self.sock.close()
 
     def send(self, request):
-        self.sock.sendall(frame(request))
+        with self.send_lock:
+            self.sock.sendall(frame(request))
 
     def receive(self):
-        line = self.reader.readline()
-        if not line:
-            raise AssertionError("Server closed the connection before replying")
-        if not line.endswith(b"\n"):
-            raise AssertionError("Response is missing its newline delimiter")
-        return json.loads(line)
+        while True:
+            line = self.reader.readline()
+            if not line:
+                raise AssertionError("Server closed the connection before replying")
+            if not line.endswith(b"\n"):
+                raise AssertionError("Response is missing its newline delimiter")
+            msg = json.loads(line)
+            if not self.keepalive.is_pong(msg):
+                return msg
 
     def request(self, request):
         self.send(request)
@@ -45,15 +115,34 @@ class ApplicationTests(unittest.TestCase):
     def client(self):
         client = Client()
         self.addCleanup(client.close)
+        # Long legacy tests need live peers to keep sending heartbeats.
+        # The new heartbeat tests deliberately control every ping themselves.
+        if self._testMethodName.split('_')[1] in {'39', '65', '66', '73', '82', '92', '101'}:
+            client.keepalive.start()
         return client
 
     def login(self, client, username="Alice"):
-        response = client.request({"type": "guest_login", "username": username})
+        response = client.request({
+            "type": "guest_login",
+            "username": username
+        })
+
         self.assertEqual(response.get("type"), "guest_login")
         self.assertIs(response.get("success"), True)
+
         pid = response.get("pid")
+
         self.assertIs(type(pid), int)
         self.assertGreaterEqual(pid, 0)
+
+        # Session token
+        token = response.get("resume_token")
+
+        self.assertIsInstance(token, str)
+        self.assertRegex(token, r"^[0-9a-f]{64}$")
+
+        client.resume_token = token
+
         return pid
 
     def assert_error(self, response, response_type, error):
@@ -1531,8 +1620,7 @@ class ApplicationTests(unittest.TestCase):
         state = self.start_game(clients,pids,rid)
         a,b,c = clients
         for req,error in (({'type':'set_ready','ready':False},'set_ready_failed'),
-                          ({'type':'leave_seat'},'leave_seat_failed'),
-                          ({'type':'leave_room'},'leave_room_failed'),
+                          ({'type':'change_room_mode','mode':'rotation'},'change_room_mode_failed'),
                           ({'type':'change_game_settings','minutes':5,'rated':False},'change_game_settings_failed'),
                           ({'type':'assign_players','p1':pids[0],'p2':pids[2]},'assign_players_failed'),
                           ({'type':'logout'},'player_busy')):
@@ -1596,7 +1684,7 @@ class ApplicationTests(unittest.TestCase):
         self.cleanup_game_room(clients,pids,names,rid)
 
 
-    # Session lifecycle: no heartbeat or resume token in this checkpoint.
+    # Session lifecycle: heartbeat is not implemented in this checkpoint.
     def test_71_disconnect_resets_ready_preserves_seat(self):
         clients,pids,names,rid = self.game_room(n=3)
         a,b,c = clients
@@ -2190,6 +2278,1387 @@ class ApplicationTests(unittest.TestCase):
         # Outsider is sole member of another room; no arena event should have arrived.
         self.assertEqual(self.get_room_state(outsider)['rid'],other_rid)
 
+    # Phase 1 additions: mode changes, active departure, spectating and material.
+    def test_93_change_room_mode(self):
+        clients, pids, names, rid = self.game_room(n=3, mode='rotation')
+        a, b, c = clients
+        before = self.owner_mutation(a, rid, 'set_ready', (b, c), ready=True)
+        self.assert_seats(before, {pids[0]: True, pids[1]: False}, [pids[2]])
+        self.assert_error(b.request({'type':'change_room_mode','mode':'manual'}),
+                          'change_room_mode','not_room_owner')
+        self.assert_error(a.request({'type':'change_room_mode','mode':'invalid'}),
+                          'change_room_mode','invalid_room_mode')
+        self.assert_error(a.request({'type':'change_room_mode','mode':'rotation'}),
+                          'change_room_mode','change_room_mode_failed')
+        outsider = self.client()
+        self.login(outsider, 'ModeOutsider')
+        self.assert_error(outsider.request({'type':'change_room_mode','mode':'manual'}),
+                          'change_room_mode','not_in_room')
+        self.assertEqual(self.get_room_state(a), before)
+        for mode in ('manual', 'casual', 'rotation', 'casual', 'manual', 'rotation', 'arena'):
+            state = self.owner_mutation(a, rid, 'change_room_mode', (b, c), mode=mode)
+            self.assertEqual(state['mode'], mode)
+            self.assert_seats(state, {}, [])
+            self.assertEqual(state['members'], before['members'])
+            self.assertEqual(state['owner'], pids[0])
+            self.assertEqual(state['settings'], before['settings'])
+            self.assertEqual(state['name'], before['name'])
+            self.assertEqual(state['is_private'], before['is_private'])
+        self.assertIsNone(state['arena']['champion'])
+        self.assertEqual(state['arena']['win_streak'], 0)
+        for mode in ('casual', 'manual', 'rotation', 'arena'):
+            self.assert_error(a.request({'type':'change_room_mode','mode':mode}),
+                              'change_room_mode','change_room_mode_failed')
+        self.assertEqual(self.get_room_state(a), state)
+        self.cleanup_game_room(clients, pids, names, rid)
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    def check_active_leave(self, kind, mode):
+        clients, pids, names, rid = self.game_room(n=3, mode=mode)
+        a, b, c = clients
+        pa, pb, pc = pids
+        state = self.start_game(clients, pids, rid)
+        outcome = 'black_win' if state['white'] == pa else 'white_win'
+        expected = {'outcome':outcome,'reason':'resignation'}
+        a.send({'type':kind})
+        final = finished = None
+        for member in clients:
+            gs = self.validate_game_state(member.receive(), state['gid'], rid)
+            self.assertEqual(gs['result'], expected)
+            event = member.receive()
+            self.assertEqual(event['type'], 'game_finished')
+            self.assertEqual(event['gid'], state['gid'])
+            self.assertEqual(event['result'], expected)
+            self.assertEqual(event['history'], [])
+            self.assertEqual(event['ply'], 0)
+            if final is not None:
+                self.assertEqual(gs, final)
+                self.assertEqual(event, finished)
+            final, finished = gs, event
+        observers = clients[1:] if kind == 'leave_room' else clients
+        expected_members = pids[1:] if kind == 'leave_room' else pids
+        expected_seats = {pb:False, pc:False} if mode in ('arena','rotation') else {pb:False}
+        room = None
+        for member in observers:
+            if kind == 'leave_room':
+                self.assert_room_event(member, 'player_left', rid, pa, names[0])
+            updated = self.receive_room_state(member, rid)
+            self.assert_seats(updated, expected_seats, [])
+            self.assertEqual({m['pid'] for m in updated['members']}, set(expected_members))
+            self.assertNotIn(pa, updated['waiting_queue'])
+            if kind == 'leave_room':
+                self.assertIn(updated['owner'], (pb, pc))
+            else:
+                self.assertEqual(updated['owner'], pa)
+            if mode == 'arena':
+                self.assertEqual(updated['arena']['champion'], pb)
+                self.assertEqual(updated['arena']['win_streak'], 1)
+            if room is not None:
+                self.assertEqual(updated, room)
+            room = updated
+        self.assertEqual(a.receive(), {'type':kind,'success':True,'rid':rid})
+        for member in clients:
+            for cmd in ('get_game_state','get_game_history'):
+                self.assert_error(member.request({'type':cmd,'gid':state['gid']}),
+                                  cmd,'game_not_accessible')
+        if kind == 'leave_room':
+            self.assert_error(a.request({'type':'get_room_state'}),
+                              'get_room_state','not_in_room')
+            self.cleanup_game_room(clients[1:], pids[1:], names[1:], rid)
+        else:
+            self.assertEqual(self.get_room_state(a), room)
+            self.cleanup_game_room(clients, pids, names, rid)
+
+    def test_94_active_leave_room(self):
+        for mode in ('casual','manual','arena','rotation'):
+            with self.subTest(mode=mode):
+                self.check_active_leave('leave_room', mode)
+
+    def test_95_active_leave_seat(self):
+        for mode in ('casual','manual','arena','rotation'):
+            with self.subTest(mode=mode):
+                self.check_active_leave('leave_seat', mode)
+
+    def test_96_spectate_player_public(self):
+        clients, pids, names, rid = self.game_room()
+        a, b = clients
+        sp = self.client(); spid = self.login(sp, 'PlayerSpectator')
+        anon = self.client()
+        self.assert_error(anon.request({'type':'spectate_player','pid':pids[0]}),
+                          'spectate_player','not_logged_in')
+        for bad in (-1, 1.0, '1', True, None, 2**64):
+            self.assert_error(sp.request({'type':'spectate_player','pid':bad}),
+                              'spectate_player','invalid_pid')
+        self.assert_error(sp.request({'type':'spectate_player'}), 'error','invalid_request')
+        self.assert_error(sp.request({'type':'spectate_player','pid':2**64-1}),
+                          'spectate_player','player_not_online')
+        self.assert_error(sp.request({'type':'spectate_player','pid':pids[0]}),
+                          'spectate_player','player_not_in_game')
+        state = self.start_game(clients, pids, rid)
+        state = self.play_move(clients, pids, state, 'e2e4')
+        self.assert_error(a.request({'type':'spectate_player','pid':pids[1]}),
+                          'spectate_player','player_busy')
+        sp.send({'type':'spectate_player','pid':pids[0]})
+        self.assert_room_event(sp,'player_joined',rid,spid,'PlayerSpectator')
+        room = self.receive_room_state(sp,rid)
+        self.assertEqual(room['current_game'],state['gid'])
+        self.assertEqual(sp.receive(), {'type':'spectate_player','success':True,
+                                        'rid':rid,'pending':False})
+        for c in clients:
+            self.assert_room_event(c,'player_joined',rid,spid,'PlayerSpectator')
+            self.assertEqual(self.receive_room_state(c,rid),room)
+        clients.append(sp); pids.append(spid); names.append('PlayerSpectator')
+        self.game_query(sp,state)
+        self.history_query(sp,state,['e2e4'])
+        state = self.play_move(clients,pids,state,'e7e5')
+        self.resign_game(clients,pids,state,moves=['e2e4','e7e5'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_97_spectate_player_private(self):
+        a,b,sp = self.client(),self.client(),self.client()
+        names = ['PrivateOwner','PrivatePlayer','PrivateSpectator']
+        pids = [self.login(c,n) for c,n in zip((a,b,sp),names)]
+        pa,pb,ps = pids
+        rid = self.create_room(a,is_private=True)
+        self.submit_join_request(b,a,rid,pb,names[1])
+        self.approve_request(a,b,rid,pb,names[1])
+        self.owner_mutation(a,rid,'take_seat',(b,))
+        self.owner_mutation(b,rid,'take_seat',(a,))
+        state = self.start_game([a,b],pids[:2],rid)
+        self.assertEqual(sp.request({'type':'spectate_player','pid':pb}),
+                         {'type':'spectate_player','success':True,'rid':rid,'pending':True})
+        self.assertEqual(a.receive(), {'type':'join_request','rid':rid,'pid':ps,'username':names[2]})
+        self.assertNotIn(ps, {m['pid'] for m in self.get_room_state(b)['members']})
+        for cmd in ('get_game_state','get_game_history'):
+            self.assert_error(sp.request({'type':cmd,'gid':state['gid']}),cmd,'game_not_accessible')
+        self.approve_request(a,sp,rid,ps,names[2],(b,))
+        self.game_query(sp,state)
+        self.history_query(sp,state,[])
+        clients = [a,b,sp]
+        state = self.play_move(clients,pids,state,'e2e4')
+        self.resign_game(clients,pids,state,moves=['e2e4'])
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_98_spectate_direct_game_rejected(self):
+        a,b,sp = self.client(),self.client(),self.client()
+        pids = [self.login(a,'DirectA'),self.login(b,'DirectB')]
+        self.login(sp,'DirectSpectator')
+        state = self.start_direct_game([a,b],pids)
+        self.assert_error(sp.request({'type':'spectate_player','pid':pids[0]}),
+                          'spectate_player','game_not_spectatable')
+        self.assert_error(sp.request({'type':'get_game_state','gid':state['gid']}),
+                          'get_game_state','game_not_accessible')
+        self.resign_game([a,b],pids,state)
+
+    # Cooperative legal UCI sequence: White has only a king after 40 plies,
+    # while Black still has mating material. No arbitrary-FEN wire API needed.
+    BARE_WHITE_LINE = ('g2g4 g7g5 h2h4 g5h4 b1a3 h7h5 c2c3 h5g4 f1h3 g4h3 '
+                       'h1h2 b8c6 e2e4 b7b6 g1f3 g8h6 d2d4 c6d4 b2b3 d4b3 '
+                       'd1d6 b3c1 e1d1 c7d6 f3d2 c1a2 h2g2 h3g2 d2f1 a2c3 '
+                       'd1e1 c3e4 a1c1 e4f2 c1c7 d8c7 a3c4 c7c4 f1g3 h4g3').split()
+
+    def play_bare_white_line(self, clients, pids, state):
+        for uci in self.BARE_WHITE_LINE:
+            state = self.play_move(clients,pids,state,uci)
+        placement = state['fen'].split()[0]
+        self.assertEqual([p for p in placement if p.isupper()], ['K'])
+        self.assertIn('q', placement)
+        self.assertTrue(state['white_turn'])
+        return state
+
+    def test_99_resignation_against_bare_king(self):
+        # Black resigning is a draw; White resigning is still a Black win.
+        for resign_color, expected in (('black','draw'),('white','black_win')):
+            with self.subTest(resign_color=resign_color):
+                clients,pids,names,rid = self.game_room()
+                state = self.start_game(clients,pids,rid)
+                state = self.play_bare_white_line(clients,pids,state)
+                actor = clients[pids.index(state[resign_color])]
+                actor.send({'type':'resign','gid':state['gid']})
+                self.receive_final(clients,state,expected,'resignation',
+                                   self.BARE_WHITE_LINE,actor,'resign')
+                self.cleanup_game_room(clients,pids,names,rid)
+
+    def test_100_insufficient_material_auto_draw(self):
+        # Cooperative line ending K vs K. All previous positions are live.
+        moves = ('h2h3 g7g5 h1h2 g5g4 h3g4 h7h5 h2h5 h8h5 g4h5 f8h6 '
+                 'a2a4 h6d2 b1d2 b7b5 a4b5 d7d6 a1a7 a8a7 h5h6 g8h6 '
+                 'g2g4 c8g4 f1h3 g4e2 g1e2 b8d7 h3d7 e8d7 b5b6 c7b6 '
+                 'e2f4 d6d5 f4d5 d8c7 d5e7 c7c2 d1c2 d7e7 c2a4 a7a4 '
+                 'e1d1 e7f6 b2b4 a4b4 d2b1 b4b1 d1c2 b1c1 c2c1 h6g4 '
+                 'c1d2 g4f2 d2e3 f2e4 e3e4 b6b5 e4d4 f6e7 d4d5 f7f6 '
+                 'd5c6 e7f7 c6b5 f6f5 b5c4 f7f6 c4b5 f5f4 b5c6 f6f7 '
+                 'c6d5 f7f6 d5d6 f6f5 d6c7 f5e5 c7d7 e5f5 d7c8 f5e5 '
+                 'c8b8 e5f6 b8a8 f6e5 a8a7 e5f6 a7b6 f6f7 b6c6 f7f8 '
+                 'c6c5 f8g7 c5d5 g7h8 d5c5 h8g8 c5d5 g8f7 d5e4 f7e8 e4f4').split()
+        clients,pids,names,rid = self.game_room()
+        state = self.start_game(clients,pids,rid)
+        for uci in moves[:-1]:
+            state = self.play_move(clients,pids,state,uci)
+        final,room,_ = self.play_move(clients,pids,state,moves[-1],
+                                      ('draw','insufficient_material'),moves)
+        self.assertEqual(sorted(p for p in final['fen'].split()[0] if p.isalpha()), ['K','k'])
+        self.assert_seats(room,dict.fromkeys(pids,False))
+        self.cleanup_game_room(clients,pids,names,rid)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1',
+                         'optional real clock timeout with bare king')
+    def test_101_timeout_against_bare_king(self):
+        clients,pids,names,rid = self.game_room(minutes=1)
+        state = self.start_game(clients,pids,rid,minutes=1)
+        state = self.play_bare_white_line(clients,pids,state)
+        state = self.play_move(clients,pids,state,'e1d2')
+        self.assertFalse(state['white_turn'])
+        for c in clients:
+            c.sock.settimeout(75)
+        try:
+            final,room,_ = self.receive_final(clients,state,'draw','timeout',
+                                              self.BARE_WHITE_LINE + ['e1d2'])
+            self.assertEqual(final['black_time'],0)
+            self.assertGreater(final['white_time'],0)
+            self.assert_seats(room,dict.fromkeys(pids,False))
+        finally:
+            for c in clients:
+                c.sock.settimeout(TIMEOUT)
+        self.cleanup_game_room(clients,pids,names,rid)
+        
+    # Session token integration: actual TCP connections and NDJSON requests.
+    def resume_request(self, client, token):
+        return client.request({"type": "resume", "resume_token": token})
+
+    def assert_resume_success(self, response, pid, old_token):
+        self.assertEqual(response.get("type"), "resume")
+        self.assertIs(response.get("success"), True)
+        self.assertEqual(response.get("pid"), pid)
+        new_token = response.get("resume_token")
+        self.assertIsInstance(new_token, str)
+        self.assertRegex(new_token, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(new_token, old_token)
+        return new_token
+
+    def test_102_lobby_resume(self):
+        a = self.client()
+        pid = self.login(a)
+        token = a.resume_token
+        a.close()
+        b = self.client()
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            response = self.resume_request(b, token)
+            if response.get("success") is True:
+                break
+            self.assert_error(response, "resume", "resume_failed")
+            self.assertLess(time.monotonic(), deadline,
+                            "Server did not accept resume after disconnect")
+            time.sleep(0.05)
+        b.resume_token = self.assert_resume_success(response, pid, token)
+        self.assertIs(b.request({"type": "list_rooms"})["success"], True)
+        self.assertIs(b.request({"type": "logout"})["success"], True)
+
+    def test_103_invalid_resume_token(self):
+        c = self.client()
+        for token in ("", "abc", "0" * 63, "g" * 64, "0" * 65, "0" * 64):
+            with self.subTest(token=token):
+                self.assert_error(self.resume_request(c, token),
+                                  "resume", "resume_failed")
+        for request in ({"type": "resume"},
+                        {"type": "resume", "resume_token": None},
+                        {"type": "resume", "resume_token": 123}):
+            self.assert_error(c.request(request), "error", "invalid_request")
+        self.assert_error(c.request({"type": "list_rooms"}),
+                          "list_rooms", "not_logged_in")
+
+    def test_104_online_resume_rejected(self):
+        a, b = self.client(), self.client()
+        self.login(a)
+        self.assert_error(self.resume_request(b, a.resume_token),
+                          "resume", "resume_failed")
+        self.assertIs(a.request({"type": "list_rooms"})["success"], True)
+        self.assertIs(a.request({"type": "logout"})["success"], True)
+
+    def test_105_logout_invalidates_token(self):
+        a = self.client()
+        self.login(a)
+        token = a.resume_token
+        self.assertIs(a.request({"type": "logout"})["success"], True)
+        b = self.client()
+        self.assert_error(self.resume_request(b, token),
+                          "resume", "resume_failed")
+
+    def test_106_active_game_resume(self):
+        clients, pids, names, rid = self.game_room()
+        state = self.start_game(clients, pids, rid)
+        wi = pids.index(state["white"])
+        bi = pids.index(state["black"])
+        white, black = clients[wi], clients[bi]
+        old_token = black.resume_token
+        old_pid = pids[bi]
+        gid = state["gid"]
+        black.close()
+        offline = self.receive_room_state(white, rid)
+        self.assertEqual(offline["current_game"], gid)
+        self.assertFalse(next(m["online"] for m in offline["members"]
+                              if m["pid"] == old_pid))
+        self.assertEqual({p["pid"] for p in offline["players"]}, set(pids))
+
+        # White's legal move must survive Black's disconnection.
+        state = self.play_move([white], [pids[wi]], state, "e2e4")
+        self.assertEqual(state["revision"], 1)
+        recovered = self.client()
+        recovered.send({"type": "resume", "resume_token": old_token})
+        # Existing application queues room_state before ACK.
+        online = self.receive_room_state(recovered, rid)
+        self.assertEqual(self.receive_room_state(white, rid), online)
+        new_token = self.assert_resume_success(recovered.receive(), old_pid, old_token)
+        self.assertTrue(next(m["online"] for m in online["members"]
+                             if m["pid"] == old_pid))
+        self.assertEqual(online["current_game"], gid)
+        self.assertEqual({p["pid"] for p in online["players"]}, set(pids))
+        self.assertEqual(self.get_room_state(recovered), online)
+        self.game_query(recovered, state)
+        self.history_query(recovered, state, ["e2e4"])
+
+        clients[bi] = recovered
+        state = self.play_move(clients, pids, state, "e7e5")
+        self.assertEqual(state["revision"], 2)
+
+        # Rotation must invalidate the original token even while offline.
+        recovered.close()
+        self.receive_room_state(white, rid)
+        retry = self.client()
+        self.assert_error(self.resume_request(retry, old_token),
+                          "resume", "resume_failed")
+        retry.send({"type": "resume", "resume_token": new_token})
+        online = self.receive_room_state(retry, rid)
+        self.assertEqual(self.receive_room_state(white, rid), online)
+        retry.resume_token = self.assert_resume_success(retry.receive(), old_pid, new_token)
+        clients[bi] = retry
+        self.game_query(retry, state)
+        self.history_query(retry, state, ["e2e4", "e7e5"])
+        self.resign_game(clients, pids, state, moves=["e2e4", "e7e5"])
+        self.cleanup_game_room(clients, pids, names, rid)
+        for c in clients:
+            self.assertIs(c.request({"type": "logout"})["success"], True)
+
+
+    # Heartbeat integration: use actual elapsed steady time, no auto-ping here.
+    def ping(self, client):
+        self.assertEqual(client.request({'type': 'ping'}),
+                         {'type': 'pong', 'success': True})
+
+    def test_107_heartbeat_ping_pong(self):
+        c = self.client()
+        self.ping(c)  # Allowed even before login.
+        self.assert_error(c.request({'type': 'list_rooms'}),
+                          'list_rooms', 'not_logged_in')
+        self.login(c)
+        self.ping(c)
+        self.assertIs(c.request({'type': 'list_rooms'})['success'], True)
+        self.assertIs(c.request({'type': 'logout'})['success'], True)
+        self.ping(c)  # Ping never creates a session.
+        self.assert_error(c.request({'type': 'list_rooms'}),
+                          'list_rooms', 'not_logged_in')
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1',
+                         'optional real 30-second heartbeat timeout test')
+    def test_108_heartbeat_idle_and_activity(self):
+        silent, bad, pinging, active, anon = [self.client() for _ in range(5)]
+        for c in (silent, bad, pinging, active):
+            self.login(c)
+        start = time.monotonic()
+        # Pings and successful application requests renew the deadline.
+        # Malformed requests and unsuccessful requests do not.
+        for offset in (10, 20):
+            time.sleep(max(0, start + offset - time.monotonic()))
+            self.ping(pinging)
+            self.assertIs(active.request({'type': 'list_rooms'})['success'], True)
+            bad.sock.sendall(b'not valid JSON\n')
+            self.assert_error(bad.receive(), 'error', 'invalid_request')
+            self.assert_error(bad.request({'type': 'not_a_command'}),
+                              'error', 'unknown_request')
+        time.sleep(max(0, start + 25 - time.monotonic()))
+        # An incomplete frame must not count as valid activity either.
+        bad.sock.sendall(b'{"type":"ping"')
+        # Prove no premature timeout on the silent socket at ~25 seconds.
+        self.assertFalse(select.select([silent.sock], [], [], 0)[0],
+                         'Silent peer closed before the 30-second deadline')
+        time.sleep(max(0, start + 33 - time.monotonic()))
+        for c in (silent, bad, anon):
+            self.assertTrue(select.select([c.sock], [], [], 3)[0],
+                            'Idle peer was not closed near the 30-second deadline')
+            try:
+                self.assertEqual(c.sock.recv(1), b'', 'Expected EOF')
+            except ConnectionResetError:
+                pass
+        self.ping(pinging)
+        self.assertIs(active.request({'type': 'list_rooms'})['success'], True)
+        for c in (pinging, active):
+            self.assertIs(c.request({'type': 'logout'})['success'], True)
+
+    @unittest.skipUnless(os.environ.get('NETCHESS_SLOW_TESTS') == '1',
+                         'optional heartbeat timeout and token resume test')
+    def test_109_heartbeat_timeout_resume(self):
+        a, b = self.client(), self.client()
+        pa, pb = self.login(a, 'HeartbeatOwner'), self.login(b, 'HeartbeatGuest')
+        rid = self.create_room(a)
+        self.join_room(b, rid, pb, 'HeartbeatGuest', (a,))
+        token = b.resume_token
+        # Keep a alive, but leave b's TCP socket open and send no more messages.
+        a.keepalive.start()
+        started = time.monotonic()
+        a.sock.settimeout(40)
+        try:
+            offline = self.receive_room_state(a, rid)
+            self.assertGreaterEqual(time.monotonic() - started, 27)
+            self.assertFalse(next(m['online'] for m in offline['members'] if m['pid'] == pb))
+            self.assertTrue(next(m['online'] for m in offline['members'] if m['pid'] == pa))
+        finally:
+            a.sock.settimeout(TIMEOUT)
+        self.assertTrue(select.select([b.sock], [], [], TIMEOUT)[0])
+        try:
+            self.assertEqual(b.sock.recv(1), b'')
+        except ConnectionResetError:
+            pass
+        b.close()
+        recovered = self.client()
+        recovered.send({'type': 'resume', 'resume_token': token})
+        online = self.receive_room_state(recovered, rid)
+        self.assertEqual(self.receive_room_state(a, rid), online)
+        recovered.resume_token = self.assert_resume_success(recovered.receive(), pb, token)
+        self.assertTrue(next(m['online'] for m in online['members'] if m['pid'] == pb))
+        self.assertEqual(self.get_room_state(recovered), online)
+        self.leave_room(recovered, rid, pb, 'HeartbeatGuest', (a,))
+        self.leave_room(a, rid, pa, 'HeartbeatOwner')
+        for c in (a, recovered):
+            self.assertIs(c.request({'type': 'logout'})['success'], True)
+
+
+    # Global player directory: public metadata, derived activity and visibility.
+    def player_directory(self, c):
+        response = c.request({'type': 'list_players'})
+        self.assertEqual(response.get('type'), 'list_players')
+        self.assertIs(response.get('success'), True)
+        players = response['players']
+        self.assertIsInstance(players, list)
+        pids = []
+        for p in players:
+            # Never expose UID, CID, resume_token or private game details.
+            self.assertEqual(set(p), {'pid', 'username', 'status',
+                                     'spectatable', 'requires_approval'})
+            self.assertIs(type(p['pid']), int)
+            self.assertIsInstance(p['username'], str)
+            self.assertIn(p['status'], ('lobby', 'matchmaking', 'in_room',
+                                        'playing', 'spectating', 'training'))
+            self.assertIs(type(p['spectatable']), bool)
+            self.assertIs(type(p['requires_approval']), bool)
+            if p['requires_approval']:
+                self.assertTrue(p['spectatable'])
+            pids.append(p['pid'])
+        self.assertEqual(pids, sorted(set(pids)))
+        return {p['pid']: p for p in players}
+
+    def assert_directory_player(self, directory, pid, name, status,
+                                spectatable=False, requires_approval=False):
+        self.assertEqual(directory[pid], {
+            'pid': pid, 'username': name, 'status': status,
+            'spectatable': spectatable, 'requires_approval': requires_approval})
+
+    def test_110_player_directory_session_lifecycle(self):
+        a, b, anon = self.client(), self.client(), self.client()
+        self.assert_error(anon.request({'type': 'list_players'}),
+                          'list_players', 'not_logged_in')
+        pa, pb = self.login(a, 'SameName'), self.login(b, 'SameName')
+        directory = self.player_directory(a)
+        self.assert_directory_player(directory, pa, 'SameName', 'lobby')
+        self.assert_directory_player(directory, pb, 'SameName', 'lobby')
+        token = b.resume_token
+        b.close()
+        deadline = time.monotonic() + TIMEOUT
+        while pb in self.player_directory(a):
+            self.assertLess(time.monotonic(), deadline, 'Offline PID still listed')
+            time.sleep(.05)
+        recovered = self.client()
+        recovered.resume_token = self.assert_resume_success(
+            self.resume_request(recovered, token), pb, token)
+        self.assert_directory_player(self.player_directory(a), pb, 'SameName', 'lobby')
+        self.assertIs(recovered.request({'type': 'logout'})['success'], True)
+        self.assertNotIn(pb, self.player_directory(a))
+        self.assertIs(a.request({'type': 'logout'})['success'], True)
+
+    def test_111_player_directory_room_and_spectating(self):
+        observer = self.client()
+        self.login(observer, 'DirectoryObserver')
+        for private in (False, True):
+            with self.subTest(private=private):
+                clients = [self.client() for _ in range(3)]
+                names = ['DirectoryA', 'DirectoryB', 'DirectorySpectator']
+                pids = [self.login(c, n) for c, n in zip(clients, names)]
+                a, b, sp = clients
+                rid = self.create_room(a, is_private=private)
+                for i in (1, 2):
+                    if private:
+                        self.submit_join_request(clients[i], a, rid, pids[i], names[i])
+                        self.approve_request(a, clients[i], rid, pids[i], names[i], clients[1:i])
+                    else:
+                        self.join_room(clients[i], rid, pids[i], names[i], clients[:i])
+                directory = self.player_directory(observer)
+                for pid, name in zip(pids, names):
+                    self.assert_directory_player(directory, pid, name, 'in_room')
+                self.owner_mutation(a, rid, 'take_seat', (b, sp))
+                self.owner_mutation(b, rid, 'take_seat', (a, sp))
+                state = self.start_game(clients, pids, rid)
+                directory = self.player_directory(observer)
+                for i in (0, 1):
+                    self.assert_directory_player(directory, pids[i], names[i],
+                                                 'playing', True, private)
+                self.assert_directory_player(directory, pids[2], names[2], 'spectating')
+                self.resign_game(clients, pids, state)
+                directory = self.player_directory(observer)
+                for pid, name in zip(pids, names):
+                    self.assert_directory_player(directory, pid, name, 'in_room')
+                self.cleanup_game_room(clients, pids, names, rid)
+                directory = self.player_directory(observer)
+                for c, pid, name in zip(clients, pids, names):
+                    self.assert_directory_player(directory, pid, name, 'lobby')
+                    self.assertIs(c.request({'type': 'logout'})['success'], True)
+        self.assertIs(observer.request({'type': 'logout'})['success'], True)
+
+    def test_112_player_directory_matchmaking_and_direct_game(self):
+        a, b, observer = self.client(), self.client(), self.client()
+        names = ['DirectoryMatchA', 'DirectoryMatchB']
+        pids = [self.login(c, n) for c, n in zip((a, b), names)]
+        self.login(observer, 'DirectoryObserver')
+        self.enqueue_matchmaking(a)
+        self.assert_directory_player(self.player_directory(observer), pids[0],
+                                     names[0], 'matchmaking')
+        self.cancel_matchmaking(a)
+        self.assert_directory_player(self.player_directory(observer), pids[0],
+                                     names[0], 'lobby')
+        state = self.start_direct_game([a, b], pids)
+        directory = self.player_directory(observer)
+        for pid, name in zip(pids, names):
+            self.assert_directory_player(directory, pid, name, 'playing')
+        self.resign_game([a, b], pids, state)
+        directory = self.player_directory(observer)
+        for pid, name in zip(pids, names):
+            self.assert_directory_player(directory, pid, name, 'lobby')
+        for c in (a, b, observer):
+            self.assertIs(c.request({'type': 'logout'})['success'], True)
+
+    def test_113_player_directory_training(self):
+        observer = self.client()
+        self.login(observer, 'DirectoryObserver')
+        c = AsyncClient('directory-training')
+        self.addCleanup(c.close)
+        name = 'DirectoryTraining'
+        login = c.request('guest_login', username=name)
+        self.assertIs(login.get('success'), True)
+        pid = login['pid']
+        response = c.request('create_training_game', mode='assisted',
+                             color='white', difficulty=5, minutes=0)
+        self.assertIs(response.get('success'), True)
+        gid = response['gid']
+        c.event('game_started', gid=gid)
+        c.event('game_state', gid=gid, revision=0)
+        self.assert_directory_player(self.player_directory(observer), pid, name, 'training')
+        self.assertIs(c.request('resign', gid=gid)['success'], True)
+        c.event('game_finished', gid=gid)
+        self.assert_directory_player(self.player_directory(observer), pid, name, 'lobby')
+        self.assertIs(c.request('logout')['success'], True)
+        self.assertIs(observer.request({'type': 'logout'})['success'], True)
+
+
+class AsyncClient:
+    """NDJSON stream client; unsolicited events are retained independently of ACKs."""
+    def __init__(self, label):
+        self.label = label
+        self.sock = socket.create_connection((HOST, PORT), timeout=ASYNC_TIMEOUT)
+        self.buffer = bytearray()
+        self.inbox = deque()
+        self.trace = deque(maxlen=16)
+        self.pid = None
+        self.send_lock = threading.Lock()
+        self.keepalive = Keepalive(self.sock, self.send_lock)
+
+    def note(self, direction, msg):
+        safe_msg = {k: ('<redacted>' if k in ('resume_token', 'password') else v)
+                    for k, v in msg.items()}
+        line = f'{self.label} {direction} {safe_msg!r}'
+        self.trace.append(line[:1000])
+        if TRACE:
+            print(line[:1000], flush=True)
+
+    def close(self):
+        self.keepalive.close()
+        self.sock.close()
+
+    def send(self, *messages):
+        for msg in messages:
+            self.note('>>', msg)
+        with self.send_lock:
+            self.sock.sendall(b''.join(map(frame, messages)))
+
+    def recv(self, deadline):
+        while True:
+            end = self.buffer.find(b'\n')
+            if end >= 0:
+                raw = bytes(self.buffer[:end])
+                del self.buffer[:end + 1]
+                try:
+                    msg = json.loads(raw.decode('utf-8'))
+                except (ValueError, UnicodeError) as exc:
+                    raise AssertionError(f'{self.label}: malformed server JSON {raw[:200]!r}') from exc
+                if not isinstance(msg, dict) or not isinstance(msg.get('type'), str):
+                    raise AssertionError(f'{self.label}: invalid server message: {msg!r}')
+                if self.keepalive.is_pong(msg):
+                    continue
+                self.note('<<', msg)
+                return msg
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.sock], [], [], max(0, left))[0]:
+                raise TimeoutError(f'{self.label}: receive timeout')
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise AssertionError(f'{self.label}: server closed connection')
+            self.buffer.extend(chunk)
+            if len(self.buffer) > 8 * 1024 * 1024:
+                raise AssertionError('Unreasonably large server frame')
+
+    def wait(self, predicate, description, timeout=None, abort_gid=None):
+        deadline = time.monotonic() + (ASYNC_TIMEOUT if timeout is None else timeout)
+        def check_abort(msg):
+            if (abort_gid is not None and msg.get('type') == 'game_finished'
+                    and msg.get('gid') == abort_gid):
+                raise AssertionError(f'Game {abort_gid} ended while waiting for {description}: {msg.get("result")}')
+        for i, msg in enumerate(self.inbox):
+            if predicate(msg):
+                del self.inbox[i]
+                return msg
+            check_abort(msg)
+        try:
+            while True:
+                msg = self.recv(deadline)
+                if predicate(msg):
+                    return msg
+                check_abort(msg)
+                self.inbox.append(msg)
+                if len(self.inbox) > 10000:
+                    raise AssertionError('Too many unmatched messages')
+        except TimeoutError as exc:
+            raise AssertionError(f'{self.label}: waiting for {description}\nRecent messages:\n' + '\n'.join(self.trace)) from exc
+
+    def ack(self, kind, timeout=None):
+        # Generic errors have type=error, not the original request type.
+        return self.wait(lambda m: (m['type'] == kind or m['type'] == 'error')
+                         and isinstance(m.get('success'), bool), f'ACK {kind}', timeout)
+
+    def request(self, kind, **fields):
+        self.send(dict(type=kind, **fields))
+        return self.ack(kind)
+
+    def event(self, kind, timeout=None, abort_gid=None, **fields):
+        return self.wait(lambda m: m['type'] == kind and all(m.get(k) == v for k, v in fields.items()),
+                         f'{kind} {fields}', timeout, abort_gid)
+
+    def login(self):
+        r = self.request('guest_login', username=f'{self.label}-{uuid.uuid4().hex[:8]}')
+        if r.get('success') is not True or type(r.get('pid')) is not int:
+            raise AssertionError(f'Login failed: {r}')
+        self.pid = r['pid']
+        return self.pid
+
+
+class FinalServerTests(unittest.TestCase):
+    def client(self, name='guest', login=True):
+        c = AsyncClient(name)
+        self.addCleanup(c.close)
+        # Long Stockfish/expiration tests may wait longer than the heartbeat deadline.
+        # Leave framing, raw buffer pressure and FD capacity tests unmodified.
+        if self._testMethodName.split('_')[1] in {'10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'}:
+            c.keepalive.start()
+        if login:
+            c.login()
+        return c
+
+    def ok(self, r, kind=None):
+        self.assertIs(r.get('success'), True, r)
+        if kind:
+            self.assertEqual(r.get('type'), kind, r)
+        return r
+
+    def error(self, r, error=None, kind=None):
+        self.assertIs(r.get('success'), False, r)
+        self.assertIsInstance(r.get('error'), str, r)
+        if error:
+            self.assertEqual(r['error'], error, r)
+        if kind:
+            self.assertEqual(r['type'], kind, r)
+        return r
+
+    def state(self, c, gid):
+        r = self.ok(c.request('get_game_state', gid=gid))
+        self.assertEqual(r['gid'], gid)
+        for k in ('revision', 'white_time', 'black_time'):
+            self.assertIs(type(r[k]), int)
+            self.assertGreaterEqual(r[k], 0)
+        self.assertIs(type(r['white_turn']), bool)
+        self.assertIsInstance(r['fen'], str)
+        return r
+
+    def history(self, c, gid, ply=None):
+        r = self.ok(c.request('get_game_history', gid=gid))
+        self.assertEqual(r['ply'], len(r['history']))
+        if ply is not None:
+            self.assertEqual(r['ply'], ply, r)
+        for m in r['history']:
+            self.assertRegex(m['uci'], UCI)
+            self.assertGreaterEqual(m['white_time'], 0)
+            self.assertGreaterEqual(m['black_time'], 0)
+        return r
+
+    def training(self, c, color='white', mode='assisted', difficulty=5, minutes=0):
+        r = self.ok(c.request('create_training_game', mode=mode, color=color,
+                              difficulty=difficulty, minutes=minutes), 'create_training_game')
+        gid = r['gid']
+        c.event('game_started', gid=gid, rid=None)
+        s = c.event('game_state', gid=gid, revision=0)
+        self.assertEqual(s['training'], {'mode': mode, 'difficulty': difficulty})
+        self.assertEqual(s['settings'], {'minutes': minutes, 'rated': False})
+        self.assertEqual(s['fen'], START_FEN)
+        if color == 'white':
+            self.assertEqual((s['white'], s['black']), (c.pid, None))
+        elif color == 'black':
+            self.assertEqual((s['white'], s['black']), (None, c.pid))
+        else:
+            self.assertIn((s['white'], s['black']), [(c.pid, None), (None, c.pid)])
+        return gid
+
+    def move(self, c, gid, rev, uci):
+        r = self.ok(c.request('make_move', gid=gid, revision=rev, uci=uci))
+        self.assertEqual(r['revision'], rev + 1)
+        return r
+
+    def ai_move(self, c, gid, rev):
+        m = c.event('move_made', gid=gid, pid=None, revision=rev, abort_gid=gid)
+        self.assertRegex(m['uci'], UCI)
+        return m
+
+    def finish(self, c, gid):
+        self.ok(c.request('resign', gid=gid))
+        r = c.event('game_finished', gid=gid)
+        self.assertEqual(r['result']['reason'], 'resignation', r)
+        self.assertEqual(r['ply'], len(r['history']))
+        return r
+
+    def analysis(self, c, gid, kind, revision=None, ply=None):
+        fields = {'gid': gid, 'ply': ply} if ply is not None else {'gid': gid, 'revision': revision}
+        ack = self.ok(c.request(kind, **fields))
+        expected = {'request_hint': 'hint_result', 'request_evaluation': 'evaluation_result',
+                    'request_post_game_analysis': 'post_game_analysis_result'}[kind]
+        r = c.event(expected, job_id=ack['job_id'], **fields)
+        self.ok(r)
+        self.assertEqual(r['status'], 'success')
+        self.assertIn('bestmove', r)
+        if r['bestmove'] is not None:
+            self.assertRegex(r['bestmove'], UCI)
+        if kind == 'request_hint':
+            self.assertIsNotNone(r['bestmove'])
+        else:
+            self.assertIsInstance(r['info'], dict)
+            self.assertIsInstance(r['info']['score'], dict)
+        if r['info'] is not None:
+            info = r['info']
+            for key in ('depth', 'seldepth', 'nodes', 'nps', 'time_ms'):
+                self.assertIs(type(info[key]), int)
+                self.assertGreaterEqual(info[key], 0)
+            if info['score'] is not None:
+                score = info['score']
+                self.assertEqual(score['perspective'], 'white')
+                self.assertIn(score['type'], ('cp', 'mate'))
+                self.assertIn(score['bound'], ('exact', 'lowerbound', 'upperbound'))
+                self.assertIs(type(score['value']), int)
+            for move in info['pv']:
+                self.assertRegex(move, UCI)
+        return r
+
+    def create_room(self, c, private=False):
+        return self.ok(c.request('create_room', name=f'test-{uuid.uuid4().hex[:8]}',
+                                 is_private=private, mode='casual', minutes=5, rated=False))['rid']
+
+    # ---------------- Existing TCP / application behavior ----------------
+    def test_01_framing_and_authentication(self):
+        c = self.client('framing', login=False)
+        self.error(c.request('list_rooms'), 'not_logged_in', 'list_rooms')
+        c.sock.sendall(b'not json\n')
+        self.error(c.ack('error'), 'invalid_request')
+        wire = frame({'type': 'guest_login', 'username': '測試玩家'})
+        c.sock.sendall(wire[:-1])
+        self.assertFalse(select.select([c.sock], [], [], 0.15)[0], 'Response before LF delimiter')
+        c.sock.sendall(wire[-1:])
+        c.pid = self.ok(c.ack('guest_login'))['pid']
+        self.error(c.request('guest_login', username='other'), 'guest_login_failed')
+        c.send({'type': 'logout'}, {'type': 'list_rooms'}, {'type': 'guest_login', 'username': 'again'})
+        self.ok(c.ack('logout'))
+        self.error(c.ack('list_rooms'), 'not_logged_in')
+        self.assertNotEqual(self.ok(c.ack('guest_login'))['pid'], c.pid)
+        self.error(c.request('not_a_command'), 'unknown_request', 'error')
+        self.ok(c.request('logout'))
+
+    def test_02_private_room_approval_and_chat(self):
+        a, b, stranger = self.client('owner'), self.client('applicant'), self.client('stranger')
+        rid = self.create_room(a, private=True)
+        self.error(b.request('join_room', rid=rid), 'join_room_failed')
+        self.ok(b.request('request_join_room', rid=rid))
+        a.event('join_request', rid=rid, pid=b.pid)
+        pending = self.ok(a.request('get_pending_requests'))['requests']
+        self.assertIn(b.pid, [x['pid'] for x in pending])
+        self.error(stranger.request('approve_join_request', pid=b.pid))
+        self.ok(a.request('approve_join_request', pid=b.pid))
+        b.event('join_request_approved', rid=rid)
+        room = self.ok(b.request('get_room_state'))
+        self.assertEqual({x['pid'] for x in room['members']}, {a.pid, b.pid})
+        self.ok(b.request('room_chat', message='你好 ♟'))
+        a.event('chat_message', rid=rid, pid=b.pid, message='你好 ♟')
+        self.ok(a.request('transfer_owner', pid=b.pid))
+        b.event('owner_changed', rid=rid, old_owner=a.pid, new_owner=b.pid)
+        self.ok(a.request('leave_room'))
+        self.ok(b.request('leave_room'))
+
+    def test_03_room_game_spectator_and_draw(self):
+        a, b, spec, outside = [self.client(n) for n in ('A', 'B', 'spectator', 'outside')]
+        rid = self.create_room(a)
+        self.ok(b.request('join_room', rid=rid))
+        for c in (a, b):
+            self.ok(c.request('take_seat'))
+            self.ok(c.request('set_ready', ready=True))
+        gid = a.event('game_started', rid=rid)['gid']
+        b.event('game_started', gid=gid)
+        s = self.state(a, gid)
+        white, black = (a, b) if s['white'] == a.pid else (b, a)
+        self.assertEqual(s['training'], None)
+        self.error(outside.request('get_game_state', gid=gid), 'game_not_accessible')
+        self.error(black.request('make_move', gid=gid, revision=0, uci='e7e5'), 'not_your_turn')
+        self.error(white.request('make_move', gid=gid, revision=0, uci='e2e5'), 'illegal_move')
+        self.move(white, gid, 0, 'e2e4')
+        self.ok(spec.request('join_room', rid=rid))
+        self.assertEqual(self.ok(spec.request('get_room_state'))['current_game'], gid)
+        self.history(spec, gid, 1)
+        self.error(spec.request('make_move', gid=gid, revision=1, uci='e7e5'), 'not_your_turn')
+        self.error(black.request('make_move', gid=gid, revision=0, uci='e7e5'), 'stale_position')
+        self.move(black, gid, 1, 'e7e5')
+        spec.event('move_made', gid=gid, revision=2, uci='e7e5', pid=black.pid)
+        self.error(white.request('request_hint', gid=gid, revision=2), 'assistance_not_allowed')
+        self.ok(white.request('offer_draw', gid=gid))
+        self.ok(black.request('respond_draw', gid=gid, accept=True))
+        for c in (a, b, spec):
+            result = c.event('game_finished', gid=gid)
+            self.assertEqual(result['result'], {'outcome': 'draw', 'reason': 'draw_agreement'})
+            self.assertEqual(result['ply'], 2)
+        self.error(spec.request('request_post_game_analysis', gid=gid, ply=0), 'game_not_accessible')
+        for c in (spec, a, b):
+            self.ok(c.request('leave_room'))
+
+    def test_04_random_matchmaking_and_rematch(self):
+        a, b = self.client('match-A'), self.client('match-B')
+        self.ok(a.request('join_matchmaking', mode='random', minutes=3))
+        self.assertTrue(self.ok(a.request('get_matchmaking_state'))['queued'])
+        self.ok(b.request('join_matchmaking', mode='random', minutes=3))
+        gid = a.event('game_started', rid=None)['gid']
+        b.event('game_started', gid=gid)
+        self.assertFalse(self.ok(a.request('get_matchmaking_state'))['queued'])
+        self.finish(a, gid)
+        b.event('game_finished', gid=gid)
+        self.ok(a.request('request_rematch', gid=gid))
+        b.event('rematch_request', gid=gid, pid=a.pid)
+        r = self.ok(b.request('respond_rematch', gid=gid, accept=True))
+        new = r['new_gid']
+        self.assertNotEqual(gid, new)
+        a.event('game_started', gid=new)
+        self.finish(b, new)
+        a.event('game_finished', gid=new)
+        self.error(a.request('join_matchmaking', mode='rated', minutes=3), 'registered_account_required')
+
+    def test_05_abrupt_disconnect_server_survives(self):
+        a = self.client('abrupt')
+        a.close()  # close without logout
+        b = self.client('survivor')
+        self.ok(b.request('list_rooms'))
+        self.ok(b.request('logout'))
+
+    # ---------------- Stockfish and new application features ----------------
+    def test_10_ai_white_first(self):
+        c = self.client('human-black')
+        gid = self.training(c, color='black')
+        m = self.ai_move(c, gid, 1)
+        s = self.state(c, gid)
+        self.assertFalse(s['white_turn'])
+        self.assertEqual(s['revision'], 1)
+        self.assertEqual(self.history(c, gid, 1)['history'][0]['uci'], m['uci'])
+        # On black's turn the evaluation still uses white perspective.
+        self.analysis(c, gid, 'request_evaluation', revision=1)
+        self.finish(c, gid)
+
+    def test_11_human_white_ai_response_and_undo(self):
+        c = self.client('human-white')
+        gid = self.training(c)
+        self.error(c.request('undo_move', gid=gid, revision=0), 'undo_move_failed')
+        self.move(c, gid, 0, 'e2e4')
+        self.ai_move(c, gid, 2)
+        self.history(c, gid, 2)
+        r = self.ok(c.request('undo_move', gid=gid, revision=2))
+        self.assertEqual(r['revision'], 3)
+        s = self.state(c, gid)
+        self.assertEqual(s['fen'], START_FEN)
+        self.assertTrue(s['white_turn'])
+        self.history(c, gid, 0)
+        self.error(c.request('make_move', gid=gid, revision=0, uci='d2d4'), 'stale_position')
+        self.move(c, gid, 3, 'd2d4')
+        self.ai_move(c, gid, 5)
+        self.finish(c, gid)
+
+    def test_12_hint_evaluation_and_no_board_mutation(self):
+        c = self.client('assisted')
+        gid = self.training(c)
+        before = self.state(c, gid)
+        self.analysis(c, gid, 'request_hint', revision=0)
+        self.analysis(c, gid, 'request_evaluation', revision=0)
+        after = self.state(c, gid)
+        self.assertEqual((after['fen'], after['revision']), (before['fen'], before['revision']))
+        self.history(c, gid, 0)
+        self.finish(c, gid)
+
+    def test_13_duplicate_jobs_and_explicit_cancel(self):
+        c, other = self.client('cancel'), self.client('intruder')
+        gid = self.training(c)
+        # Two requests in one TCP write; if accepted first, second must be denied
+        # while the first is still tracked. A very fast result is handled below.
+        c.send({'type': 'request_hint', 'gid': gid, 'revision': 0},
+               {'type': 'request_evaluation', 'gid': gid, 'revision': 0})
+        a = self.ok(c.ack('request_hint'))
+        b = c.ack('request_evaluation')
+        if b.get('success') is True:
+            # Legal only if first terminal result preceded the second ACK.
+            self.assertTrue(any(m['type'] == 'hint_result' and m.get('job_id') == a['job_id']
+                                for m in c.inbox), 'Two simultaneous assistance jobs accepted')
+            c.event('hint_result', job_id=a['job_id'])
+            job, kind = b['job_id'], 'evaluation_result'
+        else:
+            self.error(b, 'assistance_already_pending')
+            self.assertEqual(b['job_id'], a['job_id'])
+            job, kind = a['job_id'], 'hint_result'
+        self.error(other.request('cancel_assistance', job_id=job), 'assistance_not_accessible')
+        cancel = c.request('cancel_assistance', job_id=job)
+        result = c.event(kind, job_id=job)
+        if cancel.get('success') is True:
+            self.assertEqual(result['status'], 'cancelled', result)
+            self.error(result, 'assistance_cancelled')
+        else:
+            # A terminal result may already have been sent before cancel arrived.
+            self.error(cancel, 'assistance_not_accessible')
+        self.analysis(c, gid, 'request_hint', revision=0)
+        self.finish(c, gid)
+
+    def test_14_undo_while_ai_pending(self):
+        c = self.client('undo-pending')
+        gid = self.training(c)
+        c.send({'type': 'make_move', 'gid': gid, 'revision': 0, 'uci': 'e2e4'},
+               {'type': 'undo_move', 'gid': gid, 'revision': 1})
+        self.ok(c.ack('make_move'))
+        r = c.ack('undo_move')
+        if r.get('success') is not True:
+            # The AI could have completed between requests; resync instead of
+            # treating a genuine stale revision as an undo implementation bug.
+            self.error(r, 'undo_move_failed')
+            self.ai_move(c, gid, 2)
+            r = self.ok(c.request('undo_move', gid=gid, revision=2))
+        s = self.state(c, gid)
+        self.assertEqual(s['revision'], r['revision'])
+        self.assertEqual(s['fen'], START_FEN)
+        self.history(c, gid, 0)
+        # New search must work and any obsolete AI result must not mutate board.
+        self.analysis(c, gid, 'request_hint', revision=s['revision'])
+        self.history(c, gid, 0)
+        self.finish(c, gid)
+
+    def test_15_challenge_and_access_control(self):
+        c, other = self.client('challenge'), self.client('outside-ai')
+        gid = self.training(c, mode='challenge')
+        for kind in ('request_hint', 'request_evaluation', 'undo_move'):
+            self.error(c.request(kind, gid=gid, revision=0))
+            self.error(other.request(kind, gid=gid, revision=0))
+        self.error(other.request('get_game_state', gid=gid), 'game_not_accessible')
+        self.error(c.request('create_training_game', mode='assisted', color='white',
+                             minutes=0, difficulty=5), 'player_busy')
+        self.finish(c, gid)
+
+    def test_16_training_validation(self):
+        c = self.client('invalid')
+        good = dict(mode='assisted', color='white', minutes=0, difficulty=5)
+        for field, values, error in [('mode', ('bad',), 'invalid_training_mode'),
+                                     ('color', ('bad',), 'invalid_color'),
+                                     ('minutes', (-1, 2, 1.5), 'invalid_minutes'),
+                                     ('difficulty', (-1, 21, 2**32, 1.5), 'invalid_difficulty')]:
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.error(c.request('create_training_game', **dict(good, **{field: value})), error)
+        self.finish(c, self.training(c, color='random'))
+
+    def test_17_post_game_analysis_and_cancel(self):
+        c, other = self.client('archive'), self.client('archive-outsider')
+        gid = self.training(c)
+        self.move(c, gid, 0, 'e2e4')
+        self.ai_move(c, gid, 2)
+        final = self.finish(c, gid)
+        self.assertEqual(final['ply'], 2)
+        self.error(c.request('get_game_history', gid=gid), 'game_not_accessible')
+        self.error(other.request('request_post_game_analysis', gid=gid, ply=0), 'game_not_accessible')
+        self.error(c.request('request_post_game_analysis', gid=gid, ply=3), 'invalid_ply')
+        for ply in (0, 1, 2):
+            self.analysis(c, gid, 'request_post_game_analysis', ply=ply)
+        ack = self.ok(c.request('request_post_game_analysis', gid=gid, ply=0))
+        jid = ack['job_id']
+        self.error(other.request('cancel_post_game_analysis', job_id=jid), 'analysis_not_accessible')
+        cancel = c.request('cancel_post_game_analysis', job_id=jid)
+        r = c.event('post_game_analysis_result', job_id=jid)
+        if cancel.get('success') is True:
+            self.assertEqual(r['status'], 'cancelled')
+            self.error(r, 'analysis_cancelled')
+        else:
+            self.error(cancel, 'analysis_not_accessible')
+        self.analysis(c, gid, 'request_post_game_analysis', ply=0)
+
+    def test_18_concurrent_engine_jobs(self):
+        # Three games exercise concurrent use and queueing with the default 2 engines.
+        clients = [self.client(f'pool-{i}') for i in range(3)]
+        games = [self.training(c) for c in clients]
+        for c, gid in zip(clients, games):
+            c.send({'type': 'request_evaluation', 'gid': gid, 'revision': 0})
+        jobs = [self.ok(c.ack('request_evaluation'))['job_id'] for c in clients]
+        self.assertEqual(len(set(jobs)), 3)
+        # Server must continue servicing an unrelated TCP client during searches.
+        lobby = self.client('pool-lobby')
+        self.ok(lobby.request('list_rooms'))
+        for c, gid, jid in zip(clients, games, jobs):
+            result = self.ok(c.event('evaluation_result', job_id=jid, gid=gid, revision=0))
+            self.assertEqual(result['status'], 'success')
+        for c, gid in zip(clients, games):
+            self.move(c, gid, 0, 'e2e4')
+        for c, gid in zip(clients, games):
+            self.ai_move(c, gid, 2)
+            self.finish(c, gid)
+
+    def test_19_disconnect_forfeit(self):
+        if not (SLOW or os.environ.get('NETCHESS_SLOW_TESTS') == '1'):
+            self.skipTest('use --slow to wait for the 60-second reconnect deadline')
+        a, b = self.client('disconnect-A'), self.client('disconnect-B')
+        self.ok(a.request('join_matchmaking', mode='random', minutes=3))
+        self.ok(b.request('join_matchmaking', mode='random', minutes=3))
+        gid = b.event('game_started', rid=None)['gid']
+        a.close()
+        r = b.event('game_finished', gid=gid, timeout=max(75, ASYNC_TIMEOUT))
+        self.assertEqual(r['result']['reason'], 'disconnect')
+        self.ok(b.request('list_rooms'))
+
+    # ---------------- Local robustness / resource safety ----------------
+    def test_20_engine_crash_and_recovery(self):
+        if SERVER_PID is None:
+            self.skipTest('specify --server-pid for local Stockfish fault injection')
+        c = self.client('crash')
+        gid = self.training(c)
+        # Confirm working engines before injecting a fault.
+        self.analysis(c, gid, 'request_hint', revision=0)
+        old = wait_until(lambda: engine_children(SERVER_PID), 15,
+                         'Stockfish children not found', predicate=lambda x: len(x) == 2)
+        stopped = []
+        try:
+            # Pause only verified direct Stockfish children of the test server.
+            # This makes the active job deterministic rather than racing bestmove.
+            for pid, identity in old.items():
+                signal_engine(SERVER_PID, pid, identity, signal.SIGSTOP)
+                stopped.append((pid, identity))
+            wait_until(lambda: all(process_is_stopped(pid) for pid, _ in stopped),
+                       3, 'Stockfish children did not enter stopped state')
+            ack = self.ok(c.request('request_hint', gid=gid, revision=0))
+            lobby = self.client('crash-lobby')
+            # The event loop schedules the job while the engines are paused.
+            time.sleep(1.5)
+            self.ok(lobby.request('list_rooms'))
+            for pid, identity in stopped:
+                signal_engine(SERVER_PID, pid, identity, signal.SIGKILL)
+            result = c.event('hint_result', job_id=ack['job_id'], gid=gid, revision=0)
+            self.assertIs(result['success'], False, result)
+            self.assertIn(result['status'], ('failed', 'timeout'), result)
+            self.assertIsInstance(result['error'], str)
+            self.history(c, gid, 0)
+            self.ok(lobby.request('list_rooms'))
+            recovered = wait_until(lambda: engine_children(SERVER_PID), 25,
+                                   'Engine pool was not restored',
+                                   predicate=lambda x: len(x) == 2 and not set(x) & set(old))
+            self.assertEqual(len(recovered), 2)
+            self.assertTrue(all(not Path(f'/proc/{pid}').exists() or
+                                process_identity(pid) != identity
+                                for pid, identity in old.items()), 'Old child not reaped')
+            self.analysis(c, gid, 'request_evaluation', revision=0)
+            self.move(c, gid, 0, 'e2e4')
+            self.ai_move(c, gid, 2)
+            self.finish(c, gid)
+        finally:
+            # Do not leave a paused engine behind if an assertion fails.
+            for pid, identity in stopped:
+                # Resume the same original child even if the server itself died.
+                # Never signal a PID whose process identity has changed.
+                if process_identity(pid) == identity:
+                    try:
+                        os.kill(pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+
+    def test_21_rx_buffer_limit(self):
+        # A legal frame just below the 1 MiB bound still works.
+        c = self.client('rx-valid', login=False)
+        base = frame({'type': 'guest_login', 'username': 'rx-boundary'})
+        padded = base[:-1] + b' ' * (1024 * 1024 - 1 - len(base)) + b'\n'
+        c.sock.sendall(padded)
+        self.ok(c.ack('guest_login'))
+        self.ok(c.request('logout'))
+        # No newline: crossing the limit must close only the offending socket.
+        with socket.create_connection((HOST, PORT), timeout=ASYNC_TIMEOUT) as bad:
+            try:
+                bad.sendall(b'x' * (1024 * 1024 + 4096))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            assert_peer_closed(self, bad, max_bytes=0)
+        survivor = self.client('rx-survivor')
+        self.ok(survivor.request('list_rooms'))
+        self.ok(survivor.request('logout'))
+
+    def test_22_tx_buffer_limit(self):
+        # Current protocol has no username length limit below RX capacity.
+        # Each get_room_state response is ~700 KiB; 16 compact pipelined
+        # requests fit in a single server read and exceed the 4 MiB TX cap.
+        c = self.client('tx-pressure', login=False)
+        login = self.ok(c.request('guest_login', username='x' * (700 * 1024)))
+        c.pid = login['pid']
+        rid = self.create_room(c)
+        c.event('room_state', rid=rid)
+        c.send(*[{'type': 'get_room_state'} for _ in range(16)])
+        # Keep this connection unread until an unrelated request is serviced.
+        survivor = self.client('tx-survivor')
+        self.ok(survivor.request('list_rooms'))
+        # Some data may already have reached the kernel before disconnect.
+        assert_peer_closed(self, c.sock, max_bytes=16 * 1024 * 1024)
+        self.ok(survivor.request('list_rooms'))
+        self.ok(survivor.request('logout'))
+
+    def test_23_fd_set_capacity(self):
+        if SERVER_PID is None:
+            self.skipTest('specify --server-pid for local FD capacity testing')
+        import resource
+        verify_server_pid(SERVER_PID)
+        runner_limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        if runner_limit != resource.RLIM_INFINITY and runner_limit < 1100:
+            self.skipTest('test runner needs RLIMIT_NOFILE >= 1100')
+        limits = Path(f'/proc/{SERVER_PID}/limits').read_text()
+        row = next(line for line in limits.splitlines() if line.startswith('Max open files'))
+        soft = row.split()[3]
+        if soft != 'unlimited' and int(soft) < 1100:
+            self.skipTest('server needs RLIMIT_NOFILE >= 1100 to isolate FD_SETSIZE guard')
+        survivor = self.client('fd-survivor')
+        baseline = len(list(Path(f'/proc/{SERVER_PID}/fd').iterdir()))
+        sockets = []
+        rejected = False
+        try:
+            for _ in range(1024):
+                sock = socket.create_connection((HOST, PORT), timeout=5)
+                sockets.append(sock)
+                # ACK ensures accept has already happened; no large listen backlog.
+                try:
+                    sock.sendall(frame({'type': 'list_rooms'}))
+                    reply = bytearray()
+                    while b'\n' not in reply:
+                        data = sock.recv(4096)
+                        if not data:
+                            break
+                        reply.extend(data)
+                    if not reply:
+                        rejected = True
+                        break
+                    self.assertEqual(json.loads(reply.split(b'\n', 1)[0]),
+                                     {'type':'list_rooms','success':False,'error':'not_logged_in'})
+                except (ConnectionResetError, BrokenPipeError):
+                    rejected = True
+                    break
+            self.assertTrue(rejected, 'No connection rejected at FD_SETSIZE')
+            fds = [int(p.name) for p in Path(f'/proc/{SERVER_PID}/fd').iterdir()]
+            self.assertGreaterEqual(max(fds), 1023,
+                                    'Connection rejected before reaching the FD boundary')
+            self.assertLess(max(fds), 1024, 'Server retained an out-of-range FD')
+            self.ok(survivor.request('list_rooms'))
+        finally:
+            for sock in sockets:
+                sock.close()
+        wait_until(lambda: len(list(Path(f'/proc/{SERVER_PID}/fd').iterdir())),
+                   15, 'Server did not release test sockets', predicate=lambda n: n <= baseline)
+        fresh = self.client('fd-recovered')
+        self.ok(fresh.request('list_rooms'))
+        self.ok(fresh.request('logout'))
+        self.ok(survivor.request('logout'))
+
+    def test_24_spectate_training_rejected(self):
+        a = self.client('TrainingTarget')
+        spectator = self.client('TrainingSpectator')
+        gid = self.training(a, color='white', mode='assisted', minutes=0)
+        self.error(spectator.request('spectate_player', pid=a.pid),
+                   'game_not_spectatable', 'spectate_player')
+        self.error(spectator.request('get_game_state', gid=gid),
+                   'game_not_accessible', 'get_game_state')
+        self.finish(a, gid)
+
+
+
+def assert_peer_closed(test, sock, max_bytes):
+    deadline = time.monotonic() + ASYNC_TIMEOUT
+    received = 0
+    while time.monotonic() < deadline:
+        if not select.select([sock], [], [], max(0, deadline-time.monotonic()))[0]:
+            break
+        try:
+            data = sock.recv(65536)
+        except ConnectionResetError:
+            return
+        if not data:
+            return
+        received += len(data)
+        test.assertLessEqual(received, max_bytes, 'Unexpected data before disconnect')
+    test.fail('Expected server to close the offending connection')
+
+
+def wait_until(fn, seconds, message, predicate=bool):
+    deadline = time.monotonic() + seconds
+    while True:
+        value = fn()
+        if predicate(value):
+            return value
+        if time.monotonic() >= deadline:
+            raise AssertionError(f'{message}: last value={value!r}')
+        time.sleep(0.1)
+
+
+def process_identity(pid):
+    try:
+        # Linux proc stat: starttime (field 22), avoiding spaces in comm.
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def process_is_stopped(pid):
+    try:
+        state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        return state in ('T', 't')
+    except (OSError, IndexError):
+        return False
+
+
+def verify_server_pid(pid):
+    if HOST not in ('127.0.0.1', 'localhost') or not sys.platform.startswith('linux'):
+        raise ValueError('--server-pid is only supported for local Linux/WSL tests')
+    proc = Path(f'/proc/{pid}')
+    if pid <= 1 or proc.stat().st_uid != os.getuid():
+        raise ValueError('Server PID must be owned by the test runner user')
+    if Path(os.readlink(proc / 'exe')).name != 'server':
+        raise ValueError('Specified PID is not the NetChess server executable')
+    sockets = set()
+    for fd in (proc / 'fd').iterdir():
+        try:
+            link = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if link.startswith('socket:['):
+            sockets.add(link[8:-1])
+    for line in (proc / 'net/tcp').read_text().splitlines()[1:]:
+        cols = line.split()
+        if (cols[3] == '0A' and int(cols[1].split(':')[1], 16) == PORT
+                and cols[9] in sockets):
+            return
+    raise ValueError('Specified PID does not own the requested TCP listener')
+
+
+def engine_children(server_pid):
+    verify_server_pid(server_pid)
+    children = Path(f'/proc/{server_pid}/task/{server_pid}/children').read_text().split()
+    engines = {}
+    for item in children:
+        pid = int(item)
+        try:
+            exe = Path(os.readlink(f'/proc/{pid}/exe')).name
+            identity = process_identity(pid)
+            if exe == 'stockfish' and identity is not None:
+                engines[pid] = identity
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return engines
+
+
+def signal_engine(server_pid, pid, identity, sig):
+    # A pidfd prevents PID reuse between verification and signalling when available.
+    if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+        fd = os.pidfd_open(pid)
+        try:
+            if engine_children(server_pid).get(pid) != identity:
+                raise AssertionError('Stockfish process identity changed')
+            signal.pidfd_send_signal(fd, sig)
+        finally:
+            os.close(fd)
+    else:
+        if engine_children(server_pid).get(pid) != identity:
+            raise AssertionError('Stockfish process identity changed')
+        os.kill(pid, sig)
+
+
+def main():
+    global HOST, PORT, ASYNC_TIMEOUT, SLOW, TRACE, SERVER_PID
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--host', default=HOST)
+    parser.add_argument('--port', type=int, default=PORT)
+    parser.add_argument('--timeout', type=float, default=ASYNC_TIMEOUT,
+                        help='asynchronous test timeout (legacy exact-order tests keep 5 seconds)')
+    parser.add_argument('--slow', action='store_true', help='enable optional expiration/clock tests')
+    parser.add_argument('--trace', action='store_true', help='trace asynchronous tests')
+    parser.add_argument('--server-pid', type=int,
+                        help='explicit PID of disposable local server; enables crash and FD tests')
+    args, rest = parser.parse_known_args()
+    HOST, PORT, ASYNC_TIMEOUT, SLOW, TRACE, SERVER_PID = (
+        args.host, args.port, args.timeout, args.slow, args.trace, args.server_pid)
+    if ASYNC_TIMEOUT <= 0:
+        parser.error('--timeout must be positive')
+    if SLOW:
+        os.environ['NETCHESS_SLOW_TESTS'] = '1'
+    if '-h' in rest or '--help' in rest:
+        parser.print_help()
+        print('\nStandard unittest options:')
+    else:
+        try:
+            if SERVER_PID is not None:
+                verify_server_pid(SERVER_PID)
+            with socket.create_connection((HOST, PORT), timeout=5):
+                pass
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f'NetChess Arena | {HOST}:{PORT} | async timeout={ASYNC_TIMEOUT}s', flush=True)
+    # skipUnless decorators were evaluated at import time. Enable the opt-in
+    # application slow methods when --slow is provided (midnight remains opt-in).
+    if SLOW:
+        for name in ('test_39_pending_request_expiration', 'test_65_idle_clock_timeout',
+                     'test_66_disconnect_forfeit_before_clock_timeout',
+                     'test_73_expired_owner_seat_fill_and_empty_room_deletion',
+                     'test_82_direct_game_disconnect_forfeit', 'test_101_timeout_against_bare_king',
+                     'test_108_heartbeat_idle_and_activity', 'test_109_heartbeat_timeout_resume'):
+            method = getattr(ApplicationTests, name)
+            if hasattr(method, '__wrapped__'):
+                setattr(ApplicationTests, name, method.__wrapped__)
+            getattr(ApplicationTests, name).__unittest_skip__ = False
+    unittest.main(argv=[sys.argv[0], *rest], verbosity=2)
+
+
+if __name__ == '__main__':
+    main()

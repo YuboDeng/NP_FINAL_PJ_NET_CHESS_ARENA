@@ -13,18 +13,25 @@ using userid = uint64_t;
 using playerid = uint64_t;
 using timestamp = std::chrono::steady_clock::time_point;
 
-// every player has a pid, but only registered one has uid stored id db
+// every player has a pid, but only registered one has uid stored in db
 struct session {
     playerid pid;
     std::optional<userid> uid;
     std::optional<connid> cid;
     std::string username;
     std::optional<timestamp> disconnected_at = std::nullopt;
+
+    std::string resume_token;
 };
 
 struct login_result {
     playerid pid;
     std::optional<connid> old_cid;
+};
+
+struct online_player {
+    playerid pid;
+    std::string username;
 };
 
 class session_manager {
@@ -46,6 +53,13 @@ public:
     std::optional<playerid> logout(connid cid);
     std::optional<playerid> disconnect(connid cid);
     
+    std::optional<session> resume(
+        connid cid,
+        const std::string &token
+    );
+    
+    std::vector<online_player> get_online_players() const;
+    
     // clean the remaining data (defer clean)
     static constexpr auto reconnect_timeout = std::chrono::seconds(60);
     std::vector<session> get_expired_sessions() const;
@@ -59,4 +73,5 @@ public:
 
     // pid -> cid
     std::optional<session> get_session_by_pid(playerid pid) const;
+
 };

@@ -128,6 +128,7 @@ public:
     bool remove_join_request(roomid rid, playerid pid);
     void clear_join_requests(playerid pid);
     std::optional<std::vector<playerid>> get_pending_requests(roomid rid) const;
+    bool change_room_mode(roomid rid, room_mode mode);
 
     // common player functions (seating and readiness)
     bool set_ready(playerid pid, bool ready);
@@ -150,7 +151,8 @@ public:
         roomid rid,
         gameid gid,
         std::optional<playerid> winner,
-        bool aborted = false
+        bool aborted = false,
+        std::optional<playerid> departing_player = std::nullopt
     );
     std::optional<arena_stats> get_arena_stats(roomid rid) const;
     std::optional<room_snapshot> get_room_snapshot(roomid rid) const;
