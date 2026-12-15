@@ -91,7 +91,6 @@ private:
     int ai_color = 0;            // server training: 0 white, 1 black, 2 random
     bool ai_assisted = true;     // server training: assisted (hint/eval/undo) or challenge
     int ai_minutes = 0;          // server training clock, 0 = untimed
-    Field f_watch;
     bool arena_confirm = false;
     int room_minutes = 5, mm_minutes = 5;
     int room_mode = 0;
@@ -636,12 +635,40 @@ private:
             text("Searching...", PX + 84, y + 5, 15, ACCENT);
             if (button("Cancel", PX + 196, y, 80)) app.submit("cancelmm");
         }
-        field(f_watch, PX + 300, y, 84);
-        if (button("Watch", PX + 392, y, 100, 30, !to_utf8(f_watch.text).empty()))
-            app.submit("spectate " + to_utf8(f_watch.text));
         y += 44;
+        y = panel_players(y);
         y = panel_ai(y);
         panel_finished(y);
+    }
+
+    // Other online players from list_players; room games can be watched from here.
+    float panel_players(float y) {
+        y = section("ONLINE PLAYERS", y);
+        if (button("Refresh", PX + PW - 90, y - 26, 90, 24)) app.submit("players");
+        std::vector<const json *> others;
+        for (const auto &p : app.st.players)
+            if (!app.st.pid || p.value("pid", std::uint64_t(0)) != *app.st.pid) others.push_back(&p);
+        std::stable_sort(others.begin(), others.end(), [](const json *a, const json *b) {
+            return a->value("spectatable", false) > b->value("spectatable", false);
+        });
+        int shown = 0;
+        for (const json *p : others) {
+            if (shown == 3) break;
+            std::uint64_t ppid = p->value("pid", std::uint64_t(0));
+            rect(PX, y, PW, 32, PANEL);
+            text("#" + std::to_string(ppid) + "  " + p->value("username", string()) + "  " + p->value("status", string()),
+                 PX + 8, y + 6, 14);
+            if (p->value("spectatable", false)) {
+                bool priv = p->value("requires_approval", false);
+                if (button(priv ? "Ask to watch" : "Watch", PX + PW - 114, y + 2, 110, 28))
+                    app.submit("spectate " + std::to_string(ppid));
+            }
+            y += 36;
+            ++shown;
+        }
+        if (others.empty()) { text("No other players online.", PX, y, 14, MUTED); y += 26; }
+        else if (others.size() > 3) { text("+" + std::to_string(others.size() - 3) + " more (/players)", PX, y, 13, MUTED); y += 22; }
+        return y + 6;
     }
 
     // Rematch / replay / analysis after a game ended (also offline games).
@@ -978,8 +1005,10 @@ private:
             dragging = false;
         } else if (type == "leave_room" && m.value("success", false)) {
             join_requests.clear();
-        } else if (type == "guest_login" && m.value("success", false)) {
+            app.submit("players");
+        } else if ((type == "guest_login" || type == "resume") && m.value("success", false)) {
             app.submit("rooms");
+            app.submit("players");
         } else if ((type == "create_room" || type == "join_room") && m.value("success", false)) {
             app.local = LocalGame{};
             replay_mode = false;
@@ -1005,8 +1034,6 @@ int Gui::run() {
     f_name.text = U(app.opt.name);
     f_name.placeholder = "your name";
     f_room.placeholder = "room name";
-    f_watch.placeholder = "player pid";
-    f_watch.numeric = true;
     f_input.placeholder = "chat in room, or /command  (e.g. /help)";
     f_input.max_len = 1000;
 

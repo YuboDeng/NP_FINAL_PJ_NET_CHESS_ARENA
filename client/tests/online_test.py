@@ -208,13 +208,30 @@ def training(port):
 def reconnect(port):
     f = Cli("recon", port)
     try:
-        f.expect(r"logged in, pid=(\d+)")
+        pid = f.expect(r"logged in, pid=(\d+)").group(1)
         f.cmd("drop")
         f.expect(r"disconnected: dropped by user")
         f.expect(r"reconnecting \(attempt 1\)", timeout=5)
         f.expect(r"connected to", timeout=5)
-        f.expect(r"logged in, pid=(\d+)", timeout=5)
-        ok("auto reconnect and re-login after connection loss")
+        got = f.expect(r"session resumed, pid=(\d+)", timeout=5).group(1)
+        assert got == pid, f"resumed as pid {got}, expected {pid}"
+        ok("auto reconnect resumes the same session (pid kept)")
+        f.cmd("players")
+        f.expect(r"player " + pid + r"  recon\S*  lobby  \(you\)")
+        ok("list_players shows this client")
+    finally:
+        f.close()
+
+
+def heartbeat(port):
+    f = Cli("idle", port)
+    try:
+        pid = f.expect(r"logged in, pid=(\d+)").group(1)
+        time.sleep(35)  # the server drops connections silent for 30 s
+        f.cmd("players")
+        f.expect(r"player " + pid + r"  idle\S*  lobby  \(you\)")
+        assert not any("disconnected" in l for l in f.log), "dropped while idle"
+        ok("ping keeps an idle client connected past the 30 s timeout")
     finally:
         f.close()
 
@@ -223,10 +240,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--skip-bot", action="store_true")
+    ap.add_argument("--skip-idle", action="store_true", help="skip the 35 s heartbeat test")
     args = ap.parse_args()
     if not os.path.exists(CLIENT):
         sys.exit("build the client first: make build")
-    tests = [room_game, training, reconnect] + ([] if args.skip_bot else [bot_match])
+    tests = [room_game, training, reconnect] + ([] if args.skip_idle else [heartbeat]) + ([] if args.skip_bot else [bot_match])
     failed = 0
     for t in tests:
         try:

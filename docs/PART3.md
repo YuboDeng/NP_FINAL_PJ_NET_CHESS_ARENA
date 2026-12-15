@@ -6,7 +6,7 @@ Part 3 was developed against `29b6fdcb57e0a1f2a8507ebb8fb7f04c396d56f4` and merg
 
 1. `database/` extends the shared prototype from `prototype-client-db` (`3c2ee357`) and `prototype-full-app` (`545bda6f`). It builds without Qt, the server or the client.
 2. The server adapter links this library to the existing event loop, session manager, rating manager and Stockfish queue. The original move rules, rating formula, random colors and room policies remain with the server team. An updated server is required for registration, saved history and session snapshots.
-3. The merged legacy client baseline is `02da3f92`. The newer `f87fa8d` heartbeat/resume/player-list update is in local RC `9e25911`, not remote main. Qt implements these features independently. Preserve both contributors' changes when integrating.
+3. The merged legacy client baseline is `02da3f92`. The newer `f87fa8d` heartbeat/resume/player-list update was validated in local RC `9e25911` (build, unit, DB and Qt integration) and is now integrated in main; CLI online acceptance remains pending. Qt implements these features independently. Preserve both contributors' changes when integrating.
 4. `gui/` adds a separate Qt 6 desktop executable. It links the three client sources above. The older SFML executable and prototype Python/web interfaces are separate experiments. The default target uses the Qt frontend. The GUI neither starts a local engine nor links SQLite.
 5. The root Makefile, `scripts/demo.py` and `tests/` build, launch and verify the integration. Changes to the existing root README refer to this version. The Part 3 test map distinguishes automated coverage from desktop and two-machine acceptance.
 

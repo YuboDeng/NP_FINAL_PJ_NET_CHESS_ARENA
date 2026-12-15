@@ -22,7 +22,7 @@ The integration cases create random loopback ports and temporary databases. Two 
 | Part 3 `94df9c3` (merged as `cd3195c`) | DB unit, Server/Qt build, Part 3 TCP integration | PASS; 5/5 (20.548s) |
 | Part 3 `94df9c3` | Original server slow/PID regression | 132 PASS / 0 FAIL / 1 SKIP; 133 cases, 545.141s |
 | Part 3 / merged main | Visible WSLg startup and manual force logout (Part 3); integrated main build/demo | PASS |
-| Local RC `9e25911` (main + `f87fa8d`; not merged) | Clean Server, Qt, CLI build | PASS |
+| Local RC `9e25911` (main + `f87fa8d`; tested locally before integration) | Clean Server, Qt, CLI build | PASS |
 | Local RC `9e25911` | TCP / Session / Room / Game / Matchmaking / Rating | 12/12, 11/11, 11/11, 17/17, 11/11, 10/10 groups (72/72) |
 | Local RC `9e25911` | Client state / network / engine | 46/46, 17/17, 30/30 checks (93/93; Stockfish 17.1) |
 | Local RC `9e25911` | DB unit and Part 3 TCP integration | PASS; 5/5 (20.779s) |
@@ -74,7 +74,7 @@ set -o pipefail
 python3 server/tests/test_application.py --port 18081 --slow --server-pid "$SERVER_PID" -v 2>&1 | tee final-release-server-tests.log
 ```
 
-Stop/restart that server before the CLI online test. Run the latter on the RC containing f87fa8d:
+Stop/restart that server before the CLI online test. Run the latter on the integrated main or the RC containing f87fa8d:
 ```sh
 set -o pipefail
 python3 client/tests/online_test.py --port 18081 2>&1 | tee final-release-client-tests.log

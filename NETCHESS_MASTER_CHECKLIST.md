@@ -13,7 +13,7 @@
 
 ## 目前狀態（2026-12-15，v1.6）
 
-**PR #2 已合併 main `cd3195c`：Server、DB、Qt GUI 主要流程通過本機端到端測試。** 組員 B 的 Client 更新 `f87fa8d` 已納入本機 RC `9e25911`，尚未合併。Qt heartbeat/resume/player directory 已在 main。
+**PR #2 已合併 main `cd3195c`：Server、DB、Qt GUI 主要流程通過本機端到端測試。** 組員 B 的 Client 更新 `f87fa8d` 已由本機 RC `9e25911` 驗證 build/unit/Qt/DB 並納入 main；CLI Online 與最終 133-case regression 仍待驗收。Qt heartbeat/resume/player directory 已在 main。
 
 ## Release validation — 2026-12-15
 
@@ -22,7 +22,7 @@
 | Part 3 `94df9c3` (merged as `cd3195c`) | DB unit, Server/Qt build, Part 3 TCP integration | PASS; 5/5 (20.548s) |
 | Part 3 `94df9c3` | Original server slow/PID regression | 132 PASS / 0 FAIL / 1 SKIP; 133 cases, 545.141s |
 | Part 3 / merged main | Visible WSLg startup and manual force logout (Part 3); integrated main build/demo | PASS |
-| Local RC `9e25911` (main + `f87fa8d`; not merged) | Clean Server, Qt, CLI build | PASS |
+| Local RC `9e25911` (main + `f87fa8d`; tested locally before integration) | Clean Server, Qt, CLI build | PASS |
 | Local RC `9e25911` | TCP / Session / Room / Game / Matchmaking / Rating | 12/12, 11/11, 11/11, 17/17, 11/11, 10/10 groups (72/72) |
 | Local RC `9e25911` | Client state / network / engine | 46/46, 17/17, 30/30 checks (93/93; Stockfish 17.1) |
 | Local RC `9e25911` | DB unit and Part 3 TCP integration | PASS; 5/5 (20.779s) |
@@ -36,7 +36,7 @@ These are local WSL terminal results, not CI. Groups, checks and cases are disti
 - [x] RC 納入 Client 更新並完成 Server/Qt/CLI clean build。
 - [x] RC Server groups 72/72、Client checks 93/93、DB unit、Part 3 5/5、Qt mock/live PASS。
 - [ ] RC CLI Online（含 35s heartbeat）及 133-case regression 最終結果。
-- [ ] RC Client 更新合併 main（測試通過後）。
+- [x] Client 更新 `f87fa8d` 納入 main（團隊負責人決定先整合；CLI Online 與最終 Server regression 待補）。
 - [x] README / Protocol / PART3 / Test map / Master Checklist、前端差異及執行指令同步。
 - [ ] 三台實體機器／乾淨環境、LAN、Rated PvP、觀戰、重連及 Demo 網路確認。
 - [ ] 最終簡報、Demo rehearsal、團隊確認延後範圍及交付。

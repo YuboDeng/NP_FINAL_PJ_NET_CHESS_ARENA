@@ -33,11 +33,11 @@ The integrated baseline is PR #2, merged as `cd3195c`. [PROTOCOL.md](docs/PROTOC
 | Guest PvP, rooms, spectating, server training | Supported | Supported |
 | Registered login, rated games, force logout | Supported | Guest login flow only |
 | Persistent history, rankings, storage status/retry | Supported | Not exposed; local/current-game replay instead |
-| Heartbeat, token resume, online players | Integrated in main | Legacy main lacks these; `f87fa8d` added in local RC, online validation and merge pending |
+| Heartbeat, token resume, online players | Integrated in main | Integrated from `f87fa8d`; unit tests passed, online acceptance pending |
 | Offline/local Stockfish | Local study board; online AI uses server | Local engine supported |
 | Dependencies | Qt 6 Widgets/Test | C++17 CLI; optional SFML 2.x |
 
-Qt shares NetClient, ClientState and chess helpers, not the legacy App coordinator. Qt sends ping every 10 seconds and queries session state after resume. It does not need the legacy heartbeat patch to work. See [client guide](client/README.md) and [Qt guide](gui/README.md).
+Qt shares NetClient, ClientState and chess helpers, not the legacy App coordinator. Qt sends ping every 10 seconds and queries session state after resume. The legacy heartbeat patch is now integrated; Qt did not depend on it. See [client guide](client/README.md) and [Qt guide](gui/README.md).
 
 ## Release validation — 2026-12-15
 
@@ -46,7 +46,7 @@ Qt shares NetClient, ClientState and chess helpers, not the legacy App coordinat
 | Part 3 `94df9c3` (merged as `cd3195c`) | DB unit, Server/Qt build, Part 3 TCP integration | PASS; 5/5 (20.548s) |
 | Part 3 `94df9c3` | Original server slow/PID regression | 132 PASS / 0 FAIL / 1 SKIP; 133 cases, 545.141s |
 | Part 3 / merged main | Visible WSLg startup and manual force logout (Part 3); integrated main build/demo | PASS |
-| Local RC `9e25911` (main + `f87fa8d`; not merged) | Clean Server, Qt, CLI build | PASS |
+| Local RC `9e25911` (main + `f87fa8d`; tested locally before integration) | Clean Server, Qt, CLI build | PASS |
 | Local RC `9e25911` | TCP / Session / Room / Game / Matchmaking / Rating | 12/12, 11/11, 11/11, 17/17, 11/11, 10/10 groups (72/72) |
 | Local RC `9e25911` | Client state / network / engine | 46/46, 17/17, 30/30 checks (93/93; Stockfish 17.1) |
 | Local RC `9e25911` | DB unit and Part 3 TCP integration | PASS; 5/5 (20.779s) |

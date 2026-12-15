@@ -702,7 +702,7 @@ Engine Crash Recovery、RX/TX limit 與 FD capacity 已在開發者本機測試�
 
 ## 11. Handoff Checklist / 已知限制
 
-正式 Qt 已實作 persistent receiver、單一 pending ACK、revision/premove、heartbeat/resume、player directory、account/history/leaderboard、storage events；三 Client TCP 與 DB 整合已通過。新版 legacy CLI/SFML 更新仍在本機 RC 驗收。
+正式 Qt 已實作 persistent receiver、單一 pending ACK、revision/premove、heartbeat/resume、player directory、account/history/leaderboard、storage events；三 Client TCP 與 DB 整合已通過。新版 legacy CLI/SFML 更新已納入 main；本機 RC unit/build/DB/Qt 測試通過，CLI Online 與最終 Server regression 尚待驗收。
 
 現行限制：active logout 需先回 lobby；snapshot/history 為多次查詢，非跨事件原子交易；純 Guest 或未提交終局無永久恢復保證。獨立 pre-auth timeout、TLS、通用 request ID/event sequence、版本協商、跨連線事件補送、固定頻率棋鐘推送、streaming Stockfish progress、公開房間成員預覽、完整 FIDE dead-position solver 與 durable pending-save recovery 延後。課堂展示採可信網路與測試帳密。
 
