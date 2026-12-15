@@ -59,6 +59,13 @@ public:
     );
     
     std::vector<online_player> get_online_players() const;
+
+    // A save may finish after logout and a new login under a different pid.
+    std::optional<playerid> online_pid(userid uid) {
+        const auto *s = find_player_by_uid(uid);
+        if (!s || !s->cid) return std::nullopt;
+        return s->pid;
+    }
     
     // clean the remaining data (defer clean)
     static constexpr auto reconnect_timeout = std::chrono::seconds(60);

@@ -119,6 +119,7 @@ struct game_snapshot {
     std::optional<training_settings> training;
     std::optional<playerid> draw_offer;
     std::optional<game_result> result;
+    timestamp started_at{};
 };
 
 class game_manager {

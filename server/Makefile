@@ -1,26 +1,22 @@
-CXX := g++
-CXXFLAGS := -std=c++17 -Wall -Wextra -g
-CPPFLAGS := -Iinclude -Ithird_party/chess
-
+CXX ?= g++
+CXXFLAGS ?= -std=c++17 -Wall -Wextra -O1 -g0 -pthread
+CPPFLAGS += -Iinclude -Ithird_party/chess -I../database/include
+LDLIBS += -lsqlite3 -lcrypto -pthread
 TARGET := server
-
-SRC_DIR := src
-INC_DIR := include
-
-SRCS := $(wildcard $(SRC_DIR)/*.cpp)
-HEADERS := $(wildcard $(INC_DIR)/*.hpp) \
-           third_party/chess/chess.hpp
+OBJECTS := $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) build/database.o
 
 .PHONY: all build clean
-
 all: build
 	./$(TARGET)
-
 build: $(TARGET)
-
-$(TARGET): $(SRCS) $(HEADERS)
-	$(RM) $(TARGET) $(TARGET).exe
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SRCS) -o $(TARGET)
-
+$(TARGET): $(OBJECTS)
+	$(CXX) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+build/%.o: src/%.cpp
+	@mkdir -p build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+build/database.o: ../database/src/database.cpp
+	@mkdir -p build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+-include $(OBJECTS:.o=.d)
 clean:
-	$(RM) $(TARGET) $(TARGET).exe
+	rm -rf build $(TARGET) $(TARGET).exe

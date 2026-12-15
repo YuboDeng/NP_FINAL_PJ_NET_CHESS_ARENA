@@ -10,6 +10,12 @@
 #include <strings.h>
 #include <sys/select.h>
 #include <stdexcept>
+#include <csignal>
+
+namespace {
+volatile std::sig_atomic_t stopped = 0;
+void request_stop(int) { stopped = 1; }
+}
 
 using SA = sockaddr;
 
@@ -111,7 +117,9 @@ tcp_serv::~tcp_serv() {
 void tcp_serv::run() {
     fd_set rset, wset;
 
-    while (true) {
+    std::signal(SIGINT, request_stop);
+    std::signal(SIGTERM, request_stop);
+    while (!stopped) {
         cleanup_connections();
 
         FD_ZERO(&rset);

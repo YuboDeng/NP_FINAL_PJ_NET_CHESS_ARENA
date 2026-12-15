@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <system_error>
 #include <cerrno>
+#include <sys/stat.h>
 
 int main(int argc, char **argv){
     try {
@@ -42,6 +43,7 @@ int main(int argc, char **argv){
             );
         }
 
+        umask(0077);
         application server(port);
 
         std::cout << "Server initialized successfully on port " << port << '\n';

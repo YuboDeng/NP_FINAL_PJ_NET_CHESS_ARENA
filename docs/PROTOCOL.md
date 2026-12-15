@@ -1,5 +1,7 @@
 # NetChess Arena — Client–Server Protocol 交接文件
 
+> Integrated build. Read [PART3.md](PART3.md) for registered accounts, session snapshots, storage events, leaderboard, personal records and archived analysis. This file documents the earlier server baseline.
+
 > 目的：說明 Client 如何透過 TCP 與 Server 交換訊息、追蹤狀態與處理非同步事件。本文不是 JSON library、棋規或 Stockfish UCI API 的重複說明。
 >
 > 適用版本：2026-12-10，Server `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee)（Session Token、Heartbeat、Global Player Directory 與 Configurable Port）。本文件以該 commit 的 Server handlers、serializers、Session/TCP 實作及 133 個 Application test cases 為準；129-case 本機回歸紀錄為 128 PASS / 0 FAIL / 1 SKIP，後續玩家列表測試由開發者回報通過，尚未取得完整 133-case 回歸 log。

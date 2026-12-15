@@ -5,3 +5,12 @@
 .vscode/
 build/
 .env
+
+/client/client
+/client/client_gui
+/client/obj/
+*.sqlite*
+*.db
+*.db-*
+__pycache__/
+.ruff_cache/
