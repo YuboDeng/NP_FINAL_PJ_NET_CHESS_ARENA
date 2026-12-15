@@ -1,6 +1,6 @@
 # NetChess Arena — 總開發與驗收清單
 
-基準日期：2026-12-10。版本 1.5（Session Token / Heartbeat / Global Player Directory）。保留 v1.4 架構、分工、原有需求 ID 與歷史驗收；目標仍是完整功能，而非 MVP。
+基準日期：2026-12-15。版本 1.6（Part 3 merged / Final Release Candidate）。保留所有需求 ID、分工及歷史驗收；未完成項目不視為已完成。
 
 **分工：** 你（專案負責人）= Server + 共用棋規；B = Client Logic + Stockfish；C = Database + GUI。Stockfish 由 B 開發，但最終在 Server 端執行。GUI 與 Client Logic 需共同整合；全員協助系統整合。
 
@@ -11,13 +11,45 @@
 - 具體 Interface 保留彈性；先前已同意的行為與數值基準，除非團隊明確修訂，仍然有效。早期交接文件僅供參考，不要求預先設計全部程式碼。
 - 所有正式需求都必須實作及測試，或由團隊明確修訂，不得默默刪除功能。待決策事項另外追蹤，避免將暫時的 Brainstorming 當作已確認承諾。
 
-## 目前狀態（2026-12-10，v1.5）
+## 目前狀態（2026-12-15，v1.6）
+
+**PR #2 已合併 main `cd3195c`：Server、DB、Qt GUI 主要流程通過本機端到端測試。** 組員 B 的 Client 更新 `f87fa8d` 已納入本機 RC `9e25911`，尚未合併。Qt heartbeat/resume/player directory 已在 main。
+
+## Release validation — 2026-12-15
+
+| Version | Test | Result |
+| --- | --- | --- |
+| Part 3 `94df9c3` (merged as `cd3195c`) | DB unit, Server/Qt build, Part 3 TCP integration | PASS; 5/5 (20.548s) |
+| Part 3 `94df9c3` | Original server slow/PID regression | 132 PASS / 0 FAIL / 1 SKIP; 133 cases, 545.141s |
+| Part 3 / merged main | Visible WSLg startup and manual force logout (Part 3); integrated main build/demo | PASS |
+| Local RC `9e25911` (main + `f87fa8d`; not merged) | Clean Server, Qt, CLI build | PASS |
+| Local RC `9e25911` | TCP / Session / Room / Game / Matchmaking / Rating | 12/12, 11/11, 11/11, 17/17, 11/11, 10/10 groups (72/72) |
+| Local RC `9e25911` | Client state / network / engine | 46/46, 17/17, 30/30 checks (93/93; Stockfish 17.1) |
+| Local RC `9e25911` | DB unit and Part 3 TCP integration | PASS; 5/5 (20.779s) |
+| Local RC `9e25911` | Qt mock and three-client TCP live integration | PASS; dropped connections, token rotation, live state recovery |
+
+These are local WSL terminal results, not CI. Groups, checks and cases are distinct counts. The identity of the original Server skip is not confirmed by the supplied summary (expected midnight A92). SQLite code 5 in deliberate write-lock tests and Qt offscreen warnings are expected. The RC 133-case regression, CLI online suite including 35-second idle heartbeat, optional SFML build, compact Qt window and physical LAN acceptance are still pending. A wrong-directory invocation of the CLI suite did not execute tests.
+
+### 最終交付清單
+
+- [x] PR #2 合併；正式帳號、Rated、DB、History、Leaderboard、Qt 整合。
+- [x] RC 納入 Client 更新並完成 Server/Qt/CLI clean build。
+- [x] RC Server groups 72/72、Client checks 93/93、DB unit、Part 3 5/5、Qt mock/live PASS。
+- [ ] RC CLI Online（含 35s heartbeat）及 133-case regression 最終結果。
+- [ ] RC Client 更新合併 main（測試通過後）。
+- [x] README / Protocol / PART3 / Test map / Master Checklist、前端差異及執行指令同步。
+- [ ] 三台實體機器／乾淨環境、LAN、Rated PvP、觀戰、重連及 Demo 網路確認。
+- [ ] 最終簡報、Demo rehearsal、團隊確認延後範圍及交付。
+
+延後追蹤：Active Logout、獨立未登入期限、Guest Username Validation、Stale AI Job Cleanup、完整 competing deadlines、Room Detail Preview、Periodic Clock Sync、通用 Request ID / Event Sequence / version negotiation、TLS、完整死局 solver、durable pending record crash recovery、Arena 房間銷毀後持久化。Snapshot/history 非原子跨事件恢復；registered 已提交終局可由 DB 取得，純 Guest 無永久結果。Qt 為正式交付介面，legacy CLI/SFML 不要求功能等同 Qt。
+
+## 歷史紀錄（2026-12-10，v1.5；非現行狀態）
 
 **Server 核心、Guest Resume、Heartbeat、Global Player Directory 與 Configurable Port 已實作；DB、正式 Client 整合及完整重連狀態恢復仍待完成。**
 
 - 已核對 `main` [`a9d78630`](https://github.com/YuboDeng/NP_FINAL_PJ_NET_CHESS_ARENA/commit/a9d78630a33274c48cadaf2c09c0e8df7d8c75ee) 的實際新功能及 133-case 測試檔案。未獨立重跑測試。
 - Session Unit Tests：開發者回報 11/11 PASS（含 expiration）。
-- 126-case Token 回歸：119 PASS / 0 FAIL / 7 SKIP，110.695s；另補跑 A39/A65/A66/A73/A82/A101 六項全 PASS（362.057s）。
+- 126-case Token 回歸：119 PASS / 0 FAIL / 7 SKIP；另補跑 A39/A65/A66/A73/A82/A101 六項全 PASS（362.057s）。
 - 129-case Heartbeat 回歸：128 PASS / 0 FAIL / 1 SKIP，541.576s。唯一 SKIP 推定 A92（午夜），未取得該項通過紀錄。
 - A110–A113 玩家列表測試：開發者回報 OK；最新 133 cases 已確認存在，尚未取得完整 133-case log。
 - 在 `server/` 啟動獨立測試 Server，確認 PID 與 port 後執行 `python3 tests/test_application.py --port 8080 -v -f --slow --server-pid 12345`（替換 PID）。`--slow` 已修正 decorator 問題；午夜測試另以 `NETCHESS_MIDNIGHT_TEST=1` 在 UTC+8 午夜前 15–90 秒單獨執行 A92。
@@ -62,7 +94,7 @@
 | S-INT-05、ALL-01–14 | Server 已可獨立編譯測試，README/Protocol 更新；129-case 128 PASS / 1 SKIP；最新共 133 cases | Client/GUI/DB 端對端整合、Mock、完整系統驗收及 Demo 未核對。 |
 | B-ENG-01–08 | fork/exec/pipe、UCI handshake、兩個 engine、Skill Level 0–20、bestmove/info、四種 Job purpose、cancel/timeout/restart；F10–18、F20 | DB Worker 整合時檢查多執行緒 fork 安全；任意 FEN、streaming progress、模擬 UCI、獨立引擎測試與各 timeout/shutdown 分支未全面驗收。 |
 
-### 交付與剩餘工作（執行清單）
+### v1.5 歷史交付清單（非現行待辦）
 
 - [x] 前版 Server 核心、Stockfish 整合、Fix 1–7 與交接文件已提交 main。
 - [x] 本輪 Change Room Mode、Active Leave Room/Seat、Spectate Player 與 material-based draw 開發；A93–A100、F24 PASS。
@@ -78,7 +110,7 @@
 - [ ] 團隊確認原始完整需求與現行交付差距；TLS、通用 Request ID、版本協商、完整 dead-position solver 等不默默刪除。
 - [ ] 完成期末 Demo、簡報及最終系統驗收。
 
-本次只更新 Markdown 文件，不修改 Server 原始碼或測試程式。
+上列為 v1.5 歷史記錄；現行交付以 v1.6 清單為準。下方需求表依整合版證據更新。
 
 ## Server 網路層 — 你
 
@@ -109,10 +141,10 @@
 | ID | 需求 | 實作 (I) | 測試 (T) |
 | --- | --- | :---: | :---: |
 | S-SES-01 | 透過 DB 註冊及登入，支援訪客登入、登出及 Session 生命週期；唯一 playerid、可選的永久 userid 與可選的 connid。 | ◐ | ◐ |
-| S-SES-02 | 每條 Connection 僅綁定一個身分，每個註冊帳號僅有一個有效綁定；重複登入接管、force_logout，撤銷舊連線權限。 | ◐ | ◐ |
+| S-SES-02 | 每條 Connection 僅綁定一個身分，每個註冊帳號僅有一個有效綁定；重複登入接管、force_logout，撤銷舊連線權限。 | ☑ | ☑ |
 | S-SES-03 | 玩家在線狀態及活動狀態（大廳、配對中、對弈、觀戰、斷線），向相關 Client 發送一致的狀態更新。 | ◐ | ◐ |
-| S-SES-04 | 安全隨機 Resume Token；接管／重連時撤銷或更新舊 Token，拒絕無效或過期 Token。（Guest 已實作及驗收；registered 接管 wire 整合未完成。） | ◐ | ◐ |
-| S-SES-05 | Client 每 10 秒 Ping；30 秒未收到有效訊息即判定斷線；從 Server 偵測斷線起保留 60 秒重連期限（先前已確認）。 | ◐ | ◐ |
+| S-SES-04 | 安全隨機 Resume Token；接管／重連時撤銷或更新舊 Token，拒絕無效或過期 Token。（Guest/registered wire 已接入；帳號接管及 token rotation 已驗收。） | ☑ | ☑ |
+| S-SES-05 | Client 每 10 秒 Ping；30 秒未收到有效訊息即判定斷線；從 Server 偵測斷線起保留 60 秒重連期限（先前已確認）。 | ☑ | ☑ |
 | S-SES-06 | 非預期斷線保留 Session、房間成員／座位及 pid；排隊者立即移出房間 Waiting Queue，不保留順位；重連恢復最新 Session/Room/Game Snapshot（含歷史與棋鐘），不恢復過期棋局。 | ◐ | ◐ |
 | S-SES-07 | 斷線棋鐘繼續；以最早有效棋鐘超時或 60 秒斷線期限結算，雙方斷線亦同；主動登出／離房／離座依認輸流程；重連及登入接管不得被舊連線 disconnect 誤傷。 | ◐ | ◐ |
 | S-SES-08 | 支援閒置、房間內與對弈中的重連；清理過期保留座位、配對佇列及 Session；拒絕過期的非同步 DB 結果。 | ◐ | ◐ |
@@ -125,7 +157,7 @@
 | S-ROOM-02 | 每位玩家最多一個房間；建立者只成為房主與成員，不自動入座；最多兩位參賽者，座位不預分黑白；雙方 Ready、在線且無 Active Game 自動開局，開局隨機分色。 | ☑ | ☑ |
 | S-ROOM-03 | 每個 Room 同時最多一場正式棋局，Server 支援多個獨立 Room/Game 並行；觀戰者可中途加入，先完整 Snapshot 後有序增量更新；無固定觀戰上限，仍受全域資源限制。 | ◐ | ◐ |
 | S-ROOM-04 | 棋局中禁止換位、MANUAL 指派、改 Mode/Settings；觀戰、排隊與房主轉讓仍可；棋局後依模式輪替並重設 Ready；房主可主動轉讓，離房後從剩餘成員選任，空房刪除；斷線保留成員資格至期限。 | ☑ | ◐ |
-| S-ROOM-05 | 隨機休閒配對及依 Rating 配對；配對相容的時間控制及模式；隨等待時間擴大 Rating 範圍。 | ◐ | ◐ |
+| S-ROOM-05 | 隨機休閒配對及依 Rating 配對；配對相容的時間控制及模式；隨等待時間擴大 Rating 範圍。 | ☑ | ☑ |
 | S-ROOM-06 | 加入／取消／查詢配對佇列；不可重複排隊或同時加入房間；原子化配對、自動建房並開局（先前建議方案）。 | ◐ | ◐ |
 | S-ROOM-07 | 房間聊天、限定範圍廣播、成員及連線狀態通知；不同房間的資料不可互相洩漏。 | ☑ | ☑ |
 | S-ROOM-08 | CASUAL 自由入離座；MANUAL 房主指定兩位不同成員；ARENA/ROTATION 使用 FIFO Queue，禁止座位與 Queue 重疊；join_queue、leave_seat、leave_room、finish_game 共用 fill_seats helper。 | ☑ | ☑ |
@@ -171,7 +203,7 @@
 
 | ID | 需求 | 實作 (I) | 測試 (T) |
 | --- | --- | :---: | :---: |
-| S-INT-01 | 以單一專用 Worker Thread 整合同步 DB API；有限容量的工作／完成佇列、Event Loop 喚醒機制及安全關閉。 | ☐ | ☐ |
+| S-INT-01 | 以單一專用 Worker Thread 整合同步 DB API；有限容量的工作／完成佇列、Event Loop 喚醒機制及安全關閉。 | ☑ | ◐ |
 | S-INT-02 | Session/Room/Game/Socket 的狀態由 Event Loop 管理；驗證非同步完成結果的身分；已完成的永久儲存不因斷線失效。 | ◐ | ◐ |
 | S-INT-03 | Stockfish 非阻塞 stdin/stdout Pipes 加入 select；限制並行 Engine 進程數、排隊或拒絕超載，處理 partial I/O、取消／回收、過期結果及 FD_SETSIZE。 | ☑ | ☑ |
 | S-INT-04 | 整合賽後分析資料取得、排程、進度、結果與取消；統一分數視角，傳送 PV/Best Move。 | ◐ | ◐ |
@@ -179,29 +211,31 @@
 | S-INT-06 | Application 作為中間人；各 Manager 不直接操作彼此，Game 使用棋規；Room 驗證自身條件、Application 驗證身分／在線／互斥／Rated 資格，Game 建立，Room 綁定失敗則撤銷未公布棋局。統一結算交付紀錄、輪替及廣播。 | ◐ | ◐ |
 | S-INT-07 | 簡單查詢 bool/optional，需要具體錯誤原因的操作 Result Object，系統錯誤 exception；Snapshot 或短期 Const Reference 讀取，非同步工作持有獨立資料副本，不保存跨 Event Loop 的失效引用。 | ☑ | ◐ |
 | S-INT-08 | Application 決定廣播對象，Room 提供 pid、Session 提供在線 connid，TCP Server 寫入 TX Buffer；Training 只通知本人；保持正式棋局與觀戰分析隔離。 | ☑ | ☑ |
-| S-INT-09 | Rating Cache 以永久 userid 與 Rating 類別管理，記憶體先更新 Rating 及對局數，下一局立即使用；DB 非同步依序持久化、版本檢查、重試冪等；登出重登入及舊 DB Result 不得回退未同步的 Rating。 | ◐ | ☐ |
-| S-INT-10 | DB 寫入失敗保留 Pending Record，有限次非阻塞重試並回報失敗；成功前不丟棄紀錄；DB 持續故障與崩潰恢復策略見 O-09。 | ☐ | ☐ |
+| S-INT-09 | Rating Cache 以永久 userid 與 Rating 類別管理，記憶體先更新 Rating 及對局數，下一局立即使用；DB 非同步依序持久化、版本檢查、重試冪等；登出重登入及舊 DB Result 不得回退未同步的 Rating。 | ☑ | ☑ |
+| S-INT-10 | DB 寫入失敗保留 Pending Record，有限次非阻塞重試並回報失敗；成功前不丟棄紀錄；DB 持續故障與崩潰恢復策略見 O-09。 | ◐ | ☑ |
 
 ## Client 網路與邏輯 — B
 
+此表評估正式 Qt + 共用 Client Logic，不表示 legacy CLI/SFML 具有 DB UI。Qt heartbeat/resume 已驗收；legacy RC Online Test 尚待完成。無通用 Event Sequence/Handshake 等仍為部分完成。
+
 | ID | 需求 | 實作 (I) | 測試 (T) |
 | --- | --- | :---: | :---: |
-| B-CLI-01 | 直接使用 POSIX TCP Socket，位址／Port 可設定；Nonblocking 或獨立網路 Thread；GUI 不得因網路而阻塞。 | ☐ | ☐ |
-| B-CLI-02 | 處理部分讀寫、訊息分段／黏包、驗證、有限 Buffer、並行 Request 配對、非同步 Event 及超時。 | ☐ | ☐ |
-| B-CLI-03 | 連線／Handshake／驗證狀態、註冊、登入、訪客、登出、force_logout 及錯誤傳遞。 | ☐ | ☐ |
-| B-CLI-04 | 大廳／房間／配對／玩家／觀戰狀態；公開加入及私人房間申請／審核、四種 Room Mode、房主操作、座位、Ready、排隊、配對與聊天操作／Event。 | ☐ | ☐ |
-| B-CLI-05 | 維護 Server 權威棋盤本地副本；Game ID/Position Revision/Ply/Event Sequence；完整 Snapshot 恢復、去重與重新同步；不擅自正式提交走法。 | ☐ | ☐ |
-| B-CLI-06 | 使用共用棋規預覽合法走法、選擇合法升變、顯示上一步棋；最終合法性及結果由 Server 決定。 | ☐ | ☐ |
-| B-CLI-07 | Client-side Premove：儲存／顯示／取消，對手更新後重新驗證，清除過期預走棋，僅傳送合法且仍適用的棋步。 | ☐ | ☐ |
-| B-CLI-08 | 本地棋鐘推算及重新同步；開局／終局、認輸／離房確認、和棋 Offer/Accept/Decline/Claim（含預定走法）、再戰、中途觀戰；正式觀戰棋盤唯讀，分析副本另行維護。 | ☐ | ☐ |
-| B-CLI-09 | Heartbeat、Token 重連及有限重試；從完整 Snapshot 恢復 UI；使舊 Session 及待處理操作失效。 | ☐ | ☐ |
-| B-CLI-10 | 查詢歷史／排行榜／個人資料及分頁；使用獨立棋盤本地回放，支援逐步與跳轉、已記錄棋鐘及結果。 | ☐ | ☐ |
-| B-CLI-11 | 獨立 Training Camp：AI Challenge 與 Assisted Practice、難度／顏色／時間（含不限時）、再戰、分析請求／進度／取消／結果與失敗處理；不與多人房間並存。 | ☐ | ☐ |
-| B-CLI-12 | 提供 GUI 使用的操作、View State 及 Event；Mock Server 與 Headless Client 測試；與 C 協調 GUI 整合。 | ☐ | ☐ |
-| B-CLI-13 | Interactive Spectating：Live Board 與個人 Analysis Board 分離；分析期間持續接收正式走棋，可從任意歷史局面建立完整棋規副本、自由模擬合法走法、Undo/Redo、Return to Live；分析走法絕不送成正式 Move Request。 | ☐ | ☐ |
-| B-CLI-14 | Training Practice 支援 Undo 後完整 Snapshot／棋鐘恢復、主動 Hint/Evaluation、搜尋狀態與取消、Revision 防過期；Challenge 禁止輔助；訓練期間禁止加入多人房間。 | ☐ | ☐ |
-| B-CLI-15 | 支援房間詳情／成員／玩家查詢、搜尋篩選、指定玩家觀戰、房主轉讓及 ARENA/ROTATION Queue/Champion 狀態；斷線排隊順位不恢復。 | ☐ | ☐ |
-| B-CLI-16 | History 查詢與 Replay 支援 PvP/AI Challenge/Practice 分類、Practice 輔助使用次數、Rating 更新及持久化失敗狀態；與 GUI View State 對接。 | ☐ | ☐ |
+| B-CLI-01 | 直接使用 POSIX TCP Socket，位址／Port 可設定；Nonblocking 或獨立網路 Thread；GUI 不得因網路而阻塞。 | ☑ | ☑ |
+| B-CLI-02 | 處理部分讀寫、訊息分段／黏包、驗證、有限 Buffer、並行 Request 配對、非同步 Event 及超時。 | ◐ | ◐ |
+| B-CLI-03 | 連線／Handshake／驗證狀態、註冊、登入、訪客、登出、force_logout 及錯誤傳遞。 | ◐ | ☑ |
+| B-CLI-04 | 大廳／房間／配對／玩家／觀戰狀態；公開加入及私人房間申請／審核、四種 Room Mode、房主操作、座位、Ready、排隊、配對與聊天操作／Event。 | ☑ | ◐ |
+| B-CLI-05 | 維護 Server 權威棋盤本地副本；Game ID/Position Revision/Ply/Event Sequence；完整 Snapshot 恢復、去重與重新同步；不擅自正式提交走法。 | ◐ | ◐ |
+| B-CLI-06 | 使用共用棋規預覽合法走法、選擇合法升變、顯示上一步棋；最終合法性及結果由 Server 決定。 | ☑ | ◐ |
+| B-CLI-07 | Client-side Premove：儲存／顯示／取消，對手更新後重新驗證，清除過期預走棋，僅傳送合法且仍適用的棋步。 | ☑ | ☑ |
+| B-CLI-08 | 本地棋鐘推算及重新同步；開局／終局、認輸／離房確認、和棋 Offer/Accept/Decline/Claim（含預定走法）、再戰、中途觀戰；正式觀戰棋盤唯讀，分析副本另行維護。 | ☑ | ◐ |
+| B-CLI-09 | Heartbeat、Token 重連及有限重試；從完整 Snapshot 恢復 UI；使舊 Session 及待處理操作失效。 | ◐ | ◐ |
+| B-CLI-10 | 查詢歷史／排行榜／個人資料及分頁；使用獨立棋盤本地回放，支援逐步與跳轉、已記錄棋鐘及結果。 | ☑ | ☑ |
+| B-CLI-11 | 獨立 Training Camp：AI Challenge 與 Assisted Practice、難度／顏色／時間（含不限時）、再戰、分析請求／進度／取消／結果與失敗處理；不與多人房間並存。 | ◐ | ◐ |
+| B-CLI-12 | 提供 GUI 使用的操作、View State 及 Event；Mock Server 與 Headless Client 測試；與 C 協調 GUI 整合。 | ☑ | ☑ |
+| B-CLI-13 | Interactive Spectating：Live Board 與個人 Analysis Board 分離；分析期間持續接收正式走棋，可從任意歷史局面建立完整棋規副本、自由模擬合法走法、Undo/Redo、Return to Live；分析走法絕不送成正式 Move Request。 | ☑ | ☑ |
+| B-CLI-14 | Training Practice 支援 Undo 後完整 Snapshot／棋鐘恢復、主動 Hint/Evaluation、搜尋狀態與取消、Revision 防過期；Challenge 禁止輔助；訓練期間禁止加入多人房間。 | ☑ | ◐ |
+| B-CLI-15 | 支援房間詳情／成員／玩家查詢、搜尋篩選、指定玩家觀戰、房主轉讓及 ARENA/ROTATION Queue/Champion 狀態；斷線排隊順位不恢復。 | ◐ | ◐ |
+| B-CLI-16 | History 查詢與 Replay 支援 PvP/AI Challenge/Practice 分類、Practice 輔助使用次數、Rating 更新及持久化失敗狀態；與 GUI View State 對接。 | ☑ | ◐ |
 
 ## Stockfish 模組（在 Server 端執行）— B
 
@@ -237,11 +271,11 @@
 
 ## 圖形化使用者介面（GUI）— C
 
-本分支使用 Qt 6 Widgets，`make -C gui test` 與 `python3 tests/gui_live.py` 通過。後者在 Linux 上以三個 Qt 視窗和真實 TCP 連線執行，使用 offscreen 平台。各 ID 的自動測試和手動驗收步驟見 [Part 3 測試表](docs/PART3_TESTS.md)。待驗收項目包含 WSLg 顯示、實際滑鼠操作、兩台電腦連線及尚未逐一操作的 UI 路徑。
+本分支使用 Qt 6 Widgets，`make -C gui test` 與 `python3 tests/gui_live.py` 通過。後者在 Linux 上以三個 Qt 視窗和真實 TCP 連線執行，使用 offscreen 平台。各 ID 的自動測試和手動驗收步驟見 [Part 3 測試表](docs/PART3_TESTS.md)。WSLg 已實際啟動，Force Logout 已人工驗收；跨機器、小視窗及尚未逐一操作的 UI 路徑待驗收。
 
 | ID | 需求 | 實作 (I) | 測試 (T) |
 | --- | --- | :---: | :---: |
-| C-GUI-01 | 選擇 GUI Framework/Build System；C++17 Linux/WSL/WSLg；可執行 GUI 並記錄相依套件。 | ☑ | ◐ |
+| C-GUI-01 | 選擇 GUI Framework/Build System；C++17 Linux/WSL/WSLg；可執行 GUI 並記錄相依套件。 | ☑ | ☑ |
 | C-GUI-02 | 登入／註冊／訪客／登出畫面，遮蔽密碼，顯示連線／強制登出／錯誤／重連回饋。 | ☑ | ◐ |
 | C-GUI-03 | 大廳房間列表／建立／公開加入／私人房主審核、時間與四種模式設定、配對／取消、在線狀態、房間及玩家搜尋、個人資料／歷史／排行榜。 | ☑ | ◐ |
 | C-GUI-04 | 房間座位、準備／取消準備、玩家／觀戰者／房主／狀態、房間聊天、再戰與離房控制。 | ☑ | ◐ |
@@ -249,7 +283,7 @@
 | C-GUI-06 | Premove 顯示／取消、正式唯讀觀戰棋盤、中途加入；認輸／離座離房確認、和棋 Offer/Accept/Decline/Claim（含預定走法）、結果及結束原因。 | ☑ | ◐ |
 | C-GUI-07 | 歷史／回放 UI：上一步／下一步／跳轉、每步棋鐘、結果、PvP/AI/Practice 分類；分析進度／PV／分數／取消／錯誤。 | ☑ | ◐ |
 | C-GUI-08 | 網路／DB／AI 工作期間 GUI 保持流暢；透過 Client Interface 運作，不另建權威棋局狀態或直接操作網路。 | ☑ | ◐ |
-| C-GUI-09 | Mock View State/Logic 測試及手動 GUI 情境；與 B 整合並驗證實際 Server 工作流程。 | ◐ | ◐ |
+| C-GUI-09 | Mock View State/Logic 測試及手動 GUI 情境；與 B 整合並驗證實際 Server 工作流程。 | ☑ | ◐ |
 | C-GUI-10 | Interactive Spectating UI：Live/Analysis 切換、歷史局面選擇、自由分析棋盤、Undo/Redo、Return to Live；清楚標示副本而非正式棋局。 | ☑ | ☑ |
 | C-GUI-11 | Training Camp 入口、Challenge/Practice 選擇、AI 難度、顏色、時間控制／不限時、再戰；Practice 顯示 Undo、Hint、Evaluation 及搜尋／棋鐘恢復，Challenge 不提供輔助。 | ☑ | ◐ |
 | C-GUI-12 | 四種模式、房主指派／轉讓、私人申請審核、Queue 狀態、ARENA 擂主與統計；顯示斷線、Ready、Rating/儲存狀態，確認主動離開對弈將認輸。 | ☑ | ◐ |
@@ -266,11 +300,11 @@
 | ALL-06 | 房間／棋局測試：多個獨立並行房間、私人房間、配對競爭、合法／非法棋步、所有特殊棋規、觀戰、再戰、超時及和棋。 | ◐ | ◐ |
 | ALL-07 | DB 測試：不區分大小寫的唯一性、錯誤帳密／Injection、Dynamic Elo 門檻、回放棋鐘、Rollback、重複儲存及重啟後持久性。 參見 [DB 與 TCP 測試](docs/PART3_TESTS.md)。 | ☑ | ☑ |
 | ALL-08 | Engine 測試：Handshake、難度／分析、Pipe 部分讀寫、取消、超時／崩潰、並行工作、進程清理及過期 bestmove。 | ◐ | ◐ |
-| ALL-09 | 端對端整合：多個 GUI Client、帳號／大廳／配對、即時對弈、聊天、觀戰、重連、歷史／回放／Rating、AI 與分析。 | ☐ | ☐ |
+| ALL-09 | 端對端整合：多個 GUI Client、帳號／大廳／配對、即時對弈、聊天、觀戰、重連、歷史／回放／Rating、AI 與分析。 | ☑ | ◐ |
 | ALL-10 | 期末 Demo、可重現安裝／編譯／執行、測試結果、README 及已知限制；Git 不提交機密或編譯產物；初期不要求 CI。 | ◐ | ◐ |
 | ALL-11 | 整合測試：四種模式輪替、私人審核／授權目標一致、斷線移出 Queue、離房認輸原子流程、雙方斷線 Deadline、Aborted 留座、Training/Room 互斥。 | ◐ | ◐ |
 | ALL-12 | 整合測試：Analysis Board 與 Live Board 隔離、歷史局面／重連 Snapshot、Revision 與過期 Request、正式和棋與超時、Practice Undo 恢復棋鐘及取消過期 Stockfish 搜尋。 | ◐ | ◐ |
-| ALL-13 | 整合測試：連續 Rated Game 立即使用最新記憶體 Rating、DB 延遲／失敗／重試／版本／登出重登入；Training History 與 Elo 隔離。 | ◐ | ◐ |
+| ALL-13 | 整合測試：連續 Rated Game 立即使用最新記憶體 Rating、DB 延遲／失敗／重試／版本／登出重登入；Training History 與 Elo 隔離。 | ☑ | ☑ |
 | ALL-14 | 棋規進度 checkpoint：先固定必要棋規介面，評估自製正確性與剩餘整合時間；必要時及早切換成熟 Library，確認課程許可與授權，保留驗收測試。 | ◐ | ◐ |
 
 ## 待決策與早期構想（保留追蹤）

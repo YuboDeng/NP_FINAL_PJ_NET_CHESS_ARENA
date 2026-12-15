@@ -24,7 +24,37 @@ To run on separate hosts start `./server/server 8080` on one machine and `./gui/
 - [Qt client controls and dependencies](gui/README.md)
 - [Test coverage and demo checks](docs/PART3_TESTS.md)
 
-The sections below document the original server and its prior test history. For account, database and Qt behavior use the Part 3 documents above.
+The integrated baseline is PR #2, merged as `cd3195c`. [PROTOCOL.md](docs/PROTOCOL.md) and [PART3.md](docs/PART3.md) describe the same wire contract. Historical server milestones follow.
+
+## Frontend scope
+
+| Feature | Qt 6 (official demo, `gui/build/arena`) | CLI / SFML (development and fallback, `client/`) |
+| --- | --- | --- |
+| Guest PvP, rooms, spectating, server training | Supported | Supported |
+| Registered login, rated games, force logout | Supported | Guest login flow only |
+| Persistent history, rankings, storage status/retry | Supported | Not exposed; local/current-game replay instead |
+| Heartbeat, token resume, online players | Integrated in main | Legacy main lacks these; `f87fa8d` added in local RC, online validation and merge pending |
+| Offline/local Stockfish | Local study board; online AI uses server | Local engine supported |
+| Dependencies | Qt 6 Widgets/Test | C++17 CLI; optional SFML 2.x |
+
+Qt shares NetClient, ClientState and chess helpers, not the legacy App coordinator. Qt sends ping every 10 seconds and queries session state after resume. It does not need the legacy heartbeat patch to work. See [client guide](client/README.md) and [Qt guide](gui/README.md).
+
+## Release validation — 2026-12-15
+
+| Version | Test | Result |
+| --- | --- | --- |
+| Part 3 `94df9c3` (merged as `cd3195c`) | DB unit, Server/Qt build, Part 3 TCP integration | PASS; 5/5 (20.548s) |
+| Part 3 `94df9c3` | Original server slow/PID regression | 132 PASS / 0 FAIL / 1 SKIP; 133 cases, 545.141s |
+| Part 3 / merged main | Visible WSLg startup and manual force logout (Part 3); integrated main build/demo | PASS |
+| Local RC `9e25911` (main + `f87fa8d`; not merged) | Clean Server, Qt, CLI build | PASS |
+| Local RC `9e25911` | TCP / Session / Room / Game / Matchmaking / Rating | 12/12, 11/11, 11/11, 17/17, 11/11, 10/10 groups (72/72) |
+| Local RC `9e25911` | Client state / network / engine | 46/46, 17/17, 30/30 checks (93/93; Stockfish 17.1) |
+| Local RC `9e25911` | DB unit and Part 3 TCP integration | PASS; 5/5 (20.779s) |
+| Local RC `9e25911` | Qt mock and three-client TCP live integration | PASS; dropped connections, token rotation, live state recovery |
+
+These are local WSL terminal results, not CI. Groups, checks and cases are distinct counts. The identity of the original Server skip is not confirmed by the supplied summary (expected midnight A92). SQLite code 5 in deliberate write-lock tests and Qt offscreen warnings are expected. The RC 133-case regression, CLI online suite including 35-second idle heartbeat, optional SFML build, compact Qt window and physical LAN acceptance are still pending. A wrong-directory invocation of the CLI suite did not execute tests.
+
+For the full release commands see [PART3_TESTS.md](docs/PART3_TESTS.md).
 
 NetChess Arena 是以 C++17 實作的多人西洋棋網路系統。Server 透過 TCP 與多個 Client 保持連線，提供房間、配對、觀戰及棋局管理，並整合 Stockfish，支援人機訓練、提示、局面評估與賽後分析。
 
@@ -35,10 +65,11 @@ NetChess Arena 是以 C++17 實作的多人西洋棋網路系統。Server 透過
 - **Spectating**：中途加入房間或指定在線參賽玩家觀戰（私人房仍需審核）、同步棋局及棋譜、觀戰事件廣播。
 - **AI training**：Challenge / Assisted、可調棋力、選色、不限時或限時訓練、Hint、Evaluation、Undo。
 - **Post-game analysis**：以歷史 ply 分析已結束棋局，支援取消非同步工作。
-- **Session & reliability**：Guest Login/Resume Token、token rotation、60s reconnect retention、10s Client ping / 30s Server idle timeout；登入後可用 `list_players` 查詢在線玩家與觀戰資格。
+- **Accounts & persistence**：註冊登入、Force Logout、SQLite、Elo、History、Leaderboard、DB Worker、Retry、永久棋譜分析。
+- **Session & reliability**：Guest/Registered Login/Resume Token、token rotation、60s reconnect retention、10s Client ping / 30s Server idle timeout；登入後可用 `list_players` 查詢在線玩家與觀戰資格。
 - **Event-driven networking**：nonblocking TCP、`select()` I/O multiplexing、NDJSON framing、非同步 Stockfish process pool。
 
-This integration uses the supplied `main` archive at `29b6fdcb`. See the master checklist for Part 3 verification. The dated reports below record earlier server milestones.
+Part 3 was developed against `29b6fdcb` and merged as `cd3195c`. See the [master checklist](NETCHESS_MASTER_CHECKLIST.md) for current status and historical milestones.
 
 ## Architecture
 
@@ -96,7 +127,7 @@ Use [the Part 3 extensions](docs/PART3.md) for accounts, get_session_state, pers
 - TCP / UTF-8 / NDJSON、persistent receive loop、ACK 與 Event 的區別。
 - 登入、房間、開局、走棋、觀戰、配對、再戰、訓練與分析的完整訊息時序。
 - Event routing、state synchronization、revision/history、job cancellation 與斷線限制。
-- Guest login 回傳 `resume_token`；`resume` 恢復原 PID 並輪換 token。Client 必須保存最新 token、每 10 秒發送 `ping` 並接收 `pong`，重連後再查詢權威狀態。
+- Guest/registered login 回傳 `resume_token`；`resume` 恢復原 PID 並輪換 token。Client 必須保存最新 token、每 10 秒發送 `ping` 並接收 `pong`，重連後再查詢權威狀態。
 - `list_players` 提供在線玩家、活動狀態及觀戰資格；私人房間仍需批准。
 
 請勿將每次 `send()` 後收到的下一筆 JSON 一律當成 ACK；Server 可能先送 Event。實際 JSON 欄位以 Server handlers、serializers 與測試為準。

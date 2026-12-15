@@ -1,5 +1,7 @@
 # NetChess Arena — Client & Stockfish 模組
 
+本目錄為 legacy CLI/SFML 及 Qt 共用 Client Logic。正式交付介面為 [Qt 6 GUI](../gui/README.md)，使用 Qt 進行帳號、Rated、永久 History/Rankings。主線目前是較早 guest client；新版 `f87fa8d` 在本機 RC `9e25911` 通過 unit tests，Online Test / merge 待確認。
+
 客戶端有兩種介面，共用同一套網路與同步程式：圖形介面 `client_gui`（SFML）與文字介面 `client`。可獨立編譯與測試，訊息格式依照 PROTOCOL。
 
 連上 server 時，AI 功能一律由 server 的 Stockfish 處理（訓練對局、提示、評估、悔棋、賽後分析）；客戶端本機的 Stockfish 只用在離線模式（`--offline` 或還沒登入時的離線對弈），以及觀戰時的本機提示與分析。
@@ -73,7 +75,7 @@ server 的結果以 `job_id` 對應，並檢查 `gid` 與 `revision`；局面已
 - 計時：server 只在走棋時送剩餘時間，輪到的一方由客戶端自己倒數；超時判定仍由 server 決定。
 - 預走：輪到對手時輸入的走法會先存起來，對手走完後若仍合法就立刻送出，否則取消。
 
-## 需要跟 server 討論的地方
-- 斷線重連：`guest_login` 每次都給新 pid，重連後無法回到原本的對局（目前只能重新登入，或以觀戰方式看原棋局）。需要 server 提供重連 token 或依帳號恢復 session。
-- 沒有 heartbeat／ping，半開連線要靠 TCP 才能發現。
+## 舊版 main CLI/SFML 限制（RC 更新尚未合併）
+- 斷線重連：`guest_login` 每次都給新 pid，重連後無法回到原本的對局（目前只能重新登入，或以觀戰方式看原棋局）。Server 已提供 token / session state；舊 App 未使用，RC 已新增 token resume。
+- 舊 App 無 heartbeat，閒置 30 秒會被新版 Server 斷線；RC 已新增 10 秒 ping、玩家列表及 35 秒測試，尚待 Online Test 驗收。
 - 回應沒有 request id，同類型的請求連送兩次時無法對應回覆。

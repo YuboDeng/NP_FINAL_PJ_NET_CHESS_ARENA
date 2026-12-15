@@ -2,6 +2,10 @@
 
 This is the integrated Part 3 frontend. It uses Qt 6 Widgets, C++17 and Make with the team's `client` sources and the chess header already in `server/third_party/chess`. It uses the system Qt libraries dynamically. The original SFML entry point under `client/` remains available separately. The integrated build requires neither SFML nor a local Stockfish executable on the client.
 
+## Release scope
+
+Qt is the official integrated frontend in main `cd3195c`. Its heartbeat, resume, login and player directory are independent of the legacy App update. Part 3 and RC Qt integration tests passed; visible WSLg startup and force logout were manually confirmed. See [release validation](../docs/PART3_TESTS.md) for pending physical LAN and compact-window acceptance.
+
 ## Linux / WSLg
 
 Run from the repository root in a Linux desktop or an Ubuntu WSL shell with a display.
