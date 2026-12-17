@@ -5,8 +5,10 @@
 #include <QMessageBox>
 #include <QMenu>
 #include <iostream>
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <sys/socket.h>
+#endif
 #include <stdexcept>
 using namespace arena;
 #define CHECK(x)                                                                                           \
@@ -144,6 +146,7 @@ void mock() {
     std::cout << "PASS mock UI, spectator isolation, variation undo/redo, stale snapshot, premove and "
                  "promotion\n";
 }
+#ifndef _WIN32
 void authenticate(Window &w, QString user, bool guest = false) {
     w.resize(qEnvironmentVariableIsSet("ARENA_COMPACT") ? QSize(960, 650) : QSize(1200, 810));
     w.show();
@@ -363,13 +366,19 @@ void live(int port) {
     std::cout << "PASS three Qt clients, rated room, chat, spectator, draw, history, engine review and "
                  "training\n";
 }
+#endif // POSIX-only real-server fault-injection test
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setStyle("Fusion");
     try {
         mock();
-        if (argc == 2)
+        if (argc == 2) {
+#ifndef _WIN32
             live(std::stoi(argv[1]));
+#else
+            throw std::runtime_error("Real-server fault injection runs on Linux; run Windows LAN acceptance separately.");
+#endif
+        }
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';
         return 1;

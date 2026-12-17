@@ -1,19 +1,42 @@
 // NetClient framing tests against a tiny in-process fake server (no real server needed).
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
-#include <cstring>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+#include <algorithm>
+#include <cstring>
 
 #include "check.hpp"
 #include "net_client.hpp"
 
 using namespace ncc;
 
-static void put(int fd, const char *p, std::size_t n) {
+#ifdef _WIN32
+using Handle = SOCKET;
+using AddrLen = int;
+constexpr Handle bad_socket = INVALID_SOCKET;
+static int select_count(Handle) { return 0; }
+static void close_socket(Handle fd) { ::closesocket(fd); }
+#else
+using Handle = int;
+using AddrLen = socklen_t;
+constexpr Handle bad_socket = -1;
+static int select_count(Handle fd) { return fd + 1; }
+static void close_socket(Handle fd) { ::close(fd); }
+#endif
+
+static void put(Handle fd, const char *p, std::size_t n) {
     while (n > 0) {
-        ssize_t k = write(fd, p, n);
+        auto k = ::send(fd, p, static_cast<int>(n), 0);
         if (k <= 0) return;
         p += k;
         n -= static_cast<std::size_t>(k);
@@ -26,14 +49,14 @@ static std::vector<json> pump(NetClient &c, int ms, bool *alive = nullptr, std::
     FD_ZERO(&r);
     FD_SET(c.fd(), &r);
     timeval tv{0, ms * 1000};
-    if (select(c.fd() + 1, &r, nullptr, nullptr, &tv) > 0) {
+    if (select(select_count(c.fd()), &r, nullptr, nullptr, &tv) > 0) {
         bool a = c.on_readable(out, bad);
         if (alive) *alive = a;
     }
     return out;
 }
 
-static std::string read_all(int fd, int ms) {
+static std::string read_all(Handle fd, int ms) {
     std::string s;
     char buf[65536];
     for (;;) {
@@ -41,8 +64,8 @@ static std::string read_all(int fd, int ms) {
         FD_ZERO(&r);
         FD_SET(fd, &r);
         timeval tv{0, ms * 1000};
-        if (select(fd + 1, &r, nullptr, nullptr, &tv) <= 0) break;
-        ssize_t n = read(fd, buf, sizeof buf);
+        if (select(select_count(fd), &r, nullptr, nullptr, &tv) <= 0) break;
+        auto n = ::recv(fd, buf, sizeof buf, 0);
         if (n <= 0) break;
         s.append(buf, n);
     }
@@ -50,23 +73,36 @@ static std::string read_all(int fd, int ms) {
 }
 
 int main() {
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    #ifdef _WIN32
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
+    struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
+    #endif
+    Handle ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls == bad_socket) return 1;
     int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&one), sizeof one);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    bind(ls, reinterpret_cast<sockaddr *>(&addr), sizeof addr);
-    listen(ls, 4);
-    socklen_t len = sizeof addr;
-    getsockname(ls, reinterpret_cast<sockaddr *>(&addr), &len);
+    if (bind(ls, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0 || listen(ls, 4) != 0) {
+        close_socket(ls);
+        return 1;
+    }
+    AddrLen len = sizeof addr;
+    if (getsockname(ls, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
+        close_socket(ls);
+        return 1;
+    }
     std::uint16_t port = ntohs(addr.sin_port);
 
     NetClient c;
     CHECK(c.connect("127.0.0.1", port));
-    int s = accept(ls, nullptr, nullptr);
-    CHECK(s >= 0);
+    if (!c.connected()) { close_socket(ls); return 1; }
+    Handle s = accept(ls, nullptr, nullptr);
+    CHECK(s != bad_socket);
+    if (s == bad_socket) { close_socket(ls); return 1; }
 
     // client -> server: one line per message
     CHECK(c.send({{"type", "guest_login"}, {"username", "alice"}}));
@@ -124,7 +160,7 @@ int main() {
             FD_ZERO(&w);
             FD_SET(c.fd(), &w);
             timeval tv{0, 1000};
-            if (select(c.fd() + 1, nullptr, &w, nullptr, &tv) > 0) c.on_writable();
+            if (select(select_count(c.fd()), nullptr, &w, nullptr, &tv) > 0) c.on_writable();
         }
         recv += read_all(s, 20);
     }
@@ -134,14 +170,14 @@ int main() {
     CHECK(!c.want_write());
 
     // server closes: client reports it
-    close(s);
+    close_socket(s);
     bool alive = true;
     pump(c, 200, &alive);
     CHECK(!alive);
     c.close();
 
     // connection refused
-    close(ls);
+    close_socket(ls);
     NetClient d;
     CHECK(!d.connect("127.0.0.1", port, 500));
     CHECK(!d.error().empty());

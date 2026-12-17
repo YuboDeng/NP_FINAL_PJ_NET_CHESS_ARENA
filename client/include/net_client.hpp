@@ -22,8 +22,16 @@ public:
     bool connect(const std::string &host, std::uint16_t port, int timeout_ms = 3000);
     void close();
 
-    bool connected() const { return fd_ >= 0; }
-    int fd() const { return fd_; }
+#ifdef _WIN32
+    // SOCKET is pointer-sized on Windows (including x64).
+    using SocketHandle = std::uintptr_t;
+    static constexpr SocketHandle INVALID_HANDLE = static_cast<SocketHandle>(-1);
+#else
+    using SocketHandle = int;
+    static constexpr SocketHandle INVALID_HANDLE = -1;
+#endif
+    bool connected() const { return fd_ != INVALID_HANDLE; }
+    SocketHandle fd() const { return fd_; }
     const std::string &error() const { return error_; }
 
     // Queue one message; tries to flush immediately.
@@ -40,7 +48,7 @@ public:
     static constexpr std::size_t MAX_LINE = 1 << 20;
 
 private:
-    int fd_ = -1;
+    SocketHandle fd_ = INVALID_HANDLE;
     std::string rx_;
     std::string tx_;
     std::string error_;

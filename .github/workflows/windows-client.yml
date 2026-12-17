@@ -1,0 +1,73 @@
+name: Windows client release
+on:
+  push:
+    branches: [feature/windows-client-release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install existing Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config qt6-base-dev qmake6 nlohmann-json3-dev libsqlite3-dev libssl-dev stockfish fonts-dejavu-core python3
+      - name: Existing full integration tests
+        run: make test
+      - name: Client framing regression (POSIX)
+        run: |
+          make -C client obj/test_net
+          ./client/obj/test_net
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-nlohmann-json
+      - name: Configure and compile native Qt client
+        shell: msys2 {0}
+        run: |
+          cmake -S gui -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build/windows --parallel 2
+      - name: Windows GUI mock and real TCP framing tests
+        shell: msys2 {0}
+        run: ctest --test-dir build/windows --output-on-failure
+      - name: Package application and dependencies
+        shell: msys2 {0}
+        run: bash scripts/package_windows.sh build/windows/arena.exe
+      - name: Smoke test from clean Windows PATH
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
+          $exe = Join-Path $pwd 'dist\NetChess_Arena_Windows_x64\NetChess.exe'
+          if (!(Test-Path $exe)) { throw "Missing packaged executable" }
+          $dir = Split-Path $exe
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $dir -ArgumentList '--help' -PassThru
+          if (!$proc.WaitForExit(15000)) {
+            $proc.Kill()
+            throw "Packaged executable failed to exit"
+          }
+          if ($proc.ExitCode -ne 0) { throw "Launch failed: $($proc.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetChess_Arena_Windows_x64
+          path: dist/NetChess_Arena_Windows_x64/
+          if-no-files-found: error
+          retention-days: 14
