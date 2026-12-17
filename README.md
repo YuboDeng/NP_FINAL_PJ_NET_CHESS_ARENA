@@ -21,6 +21,7 @@ To run on separate hosts start `./server/server 8080` on one machine and `./gui/
 
 - [Part 3 protocol and integration](docs/PART3.md)
 - [SQLite API and schema](database/README.md)
+- [Game rules and player handbook (遊戲規則與玩家手冊)](docs/GAME_RULES.md)
 - [Qt client controls and dependencies](gui/README.md)
 - [Test coverage and demo checks](docs/PART3_TESTS.md)
 
