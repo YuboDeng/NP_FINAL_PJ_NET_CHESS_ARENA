@@ -52,7 +52,12 @@ if [[ -d "$prefix/share/licenses" ]]; then
     cp -R "$prefix/share/licenses" "$out/licenses/msys2"
 fi
 pacman -Q > "$out/licenses/msys2-package-manifest.txt"
-git rev-parse HEAD > "$out/BUILD_COMMIT.txt"
+if [[ -n "${GITHUB_SHA:-}" ]]; then
+    # Actions checkout uses this exact revision; Git may be absent in MSYS2.
+    printf '%s\n' "$GITHUB_SHA" > "$out/BUILD_COMMIT.txt"
+else
+    git rev-parse HEAD > "$out/BUILD_COMMIT.txt"
+fi
 cat > "$out/README.txt" <<'EOF'
 NetChess Arena - Windows x64
 1. Extract the entire archive to a folder; do not run the EXE inside the ZIP.
